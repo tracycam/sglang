@@ -1479,7 +1479,10 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
 
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if cfg.device not in ("cuda", "cpu", "xpu"):
+    if current_platform.is_out_of_tree():
+        if not current_platform.supports_speculative_algorithm("NGRAM"):
+            raise ValueError(f"NGRAM is not supported on {cfg.device!r}")
+    elif cfg.device not in ("cuda", "cpu", "xpu"):
         raise ValueError(
             "Ngram speculative decoding only supports CUDA, CPU, or XPU devices."
         )

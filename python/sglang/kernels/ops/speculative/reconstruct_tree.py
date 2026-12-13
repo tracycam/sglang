@@ -44,11 +44,6 @@ from sglang.srt.utils import is_cuda, is_hip, is_xpu, next_power_of_2
 
 _is_xpu = is_xpu()
 
-if is_cuda() or is_hip():
-    from sglang.kernels.ops.speculative.tree import reconstruct_indices_from_tree_mask
-elif not _is_xpu:
-    from sgl_kernel.speculative import reconstruct_indices_from_tree_mask
-
 # Sentinel for "no ancestor / not-yet-found child": any value >= n. Reductions use
 # n for min-searches (first child/sibling) and -1 for max-searches (parent).
 
@@ -170,19 +165,24 @@ def reconstruct_indices_from_tree_mask_func(
     batch_size: int,
     draft_token_num: int,
 ) -> None:
-    if _is_xpu:
-        reconstruct_indices_from_tree_mask_triton(
-            tree_mask,
-            verified_seq_len,
-            positions,
-            retrieve_index,
-            retrieve_next_token,
-            retrieve_next_sibling,
-            batch_size,
-            draft_token_num,
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        reconstruct = current_platform.get_speculative_tree_reconstruction_fn()
+        if reconstruct is None:
+            raise NotImplementedError("The selected platform has no NGRAM tree operator")
+    elif _is_xpu:
+        reconstruct = reconstruct_indices_from_tree_mask_triton
+    elif is_cuda() or is_hip():
+        from sglang.kernels.ops.speculative.tree import (
+            reconstruct_indices_from_tree_mask as reconstruct,
         )
-        return
-    reconstruct_indices_from_tree_mask(
+    else:
+        from sgl_kernel.speculative import (
+            reconstruct_indices_from_tree_mask as reconstruct,
+        )
+
+    reconstruct(
         tree_mask,
         verified_seq_len,
         positions,

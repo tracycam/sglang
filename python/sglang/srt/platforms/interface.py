@@ -238,6 +238,10 @@ class SRTPlatform(DeviceMixin):
         """Return a platform implementation for speculative KV-cache locations."""
         return None
 
+    def get_speculative_tree_reconstruction_fn(self) -> Optional[Callable[..., None]]:
+        """Return the device operator writing NGRAM positions and tree links."""
+        return None
+
     def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:
         """Return a worker class replacing the built-in one, or None to keep it.
 
