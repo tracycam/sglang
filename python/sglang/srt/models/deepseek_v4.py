@@ -3480,6 +3480,14 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         """If *norm* is given and the TileLang path is active, the returned
         hidden_states are already post-norm (the norm is fused into the kernel)."""
 
+        from sglang.srt.platforms import current_platform
+
+        if current_platform.is_out_of_tree():
+            hc = mhc.HcSubLayer(self.hc_cfg, hc_fn, hc_scale, hc_base, norm)
+            pre, post, comb = mhc.mix_stats(hc, x)
+            y = current_platform.get_mhc_ops().combine(x.flatten(1), pre)
+            return y, post, comb, False
+
         @compile_in_capture_mode
         def hc_pre_torch_impl(x, hc_fn):
             x_flat = x.flatten(1).float()

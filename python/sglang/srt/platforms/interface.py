@@ -176,6 +176,10 @@ class SRTPlatform(DeviceMixin):
         """
         return {}
 
+    def get_mhc_ops(self):
+        """Return mix_stats, combine and post for the non-CUDA decoder."""
+        raise NotImplementedError("Platform does not implement hyper-connections")
+
     def get_dsv4_attn_backend_cls(self) -> type:
         """Return the compressed-attention backend paired with the dsv4 pool."""
         raise NotImplementedError("Platform does not implement compressed attention")

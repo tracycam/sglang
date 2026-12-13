@@ -359,6 +359,11 @@ def mix_stats(
 
 
 def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        return current_platform.get_mhc_ops().mix_stats(hc, x)
+
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats,
         hc_mix_stats_sinkhorn,
@@ -527,7 +532,7 @@ def _combine(
     quantized: Optional[list],
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
-    from sglang.kernels.ops.layernorm.mhc import mhc_combine
+    from sglang.srt.platforms import current_platform
 
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
@@ -536,6 +541,10 @@ def _combine(
 
     if apply_pre is None:
         return norm(x[:, 0, :])
+    if current_platform.is_out_of_tree():
+        return norm(current_platform.get_mhc_ops().combine(x_flat, apply_pre))
+
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
     hopper_fused = (
@@ -589,6 +598,11 @@ def post(
     """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits."""
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
+
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        return current_platform.get_mhc_ops().post(x, residual, post_mix, comb)
 
     if _is_npu:
         from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
