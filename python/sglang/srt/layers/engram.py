@@ -80,6 +80,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -749,6 +750,9 @@ class _HostTable:
         # Advisory before the first touch: pages are allocated huge at fault time.
         self.mm.madvise(mmap.MADV_HUGEPAGE)
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
+        if current_platform.is_out_of_tree():
+            self.device_ptr = current_platform.register_host_memory(self.bytes, nbytes)
+            return
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
@@ -806,6 +810,8 @@ class _HostTable:
         if not self.dirty:
             return
         self.dirty = False
+        if current_platform.is_out_of_tree():
+            return
         per_node = self.replication == EngramReplication.PER_NODE
         if per_node:
             self.group.barrier()
@@ -1304,6 +1310,12 @@ class EngramEmbedding(nn.Module):
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
         config = resolve_engram_config(len(column_bounds) - 1)
+        if current_platform.is_out_of_tree() and (
+            mxfp4
+            or config.replication != EngramReplication.NONE
+            or config.lookup != EngramLookup.ALL_REDUCE
+        ):
+            raise ValueError("Platform Engram requires per-rank E4M3 tables and all-reduce")
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
         if config.replication == EngramReplication.GROUP_SHARDS:
@@ -1358,14 +1370,15 @@ class EngramEmbedding(nn.Module):
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
             f"sglang_engram_{layer_id}",
-            get_parallel().tp_group,
+            get_parallel().tp_group if per_node else None,
         )
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.scale = nn.Parameter(scale, requires_grad=False)
         device_ptr = self.host_table.device_ptr
         self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
-        self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+        if not current_platform.is_out_of_tree():
+            self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
     @property
     def _shared(self) -> bool:
@@ -1513,6 +1526,14 @@ class EngramEmbedding(nn.Module):
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
             return self.new_rows(indices).zero_()
+        if current_platform.is_out_of_tree():
+            out = self.new_rows(indices)
+            w_ptr, s_ptr = self._host_table_ptrs if self.host_table is not None else (None, None)
+            current_platform.apply_engram_gather(
+                self.weight, self.scale, indices.reshape(-1), out.view(-1, self.dim),
+                self.rows, self.dim, self.row_start, FP8_BLOCK_SIZE, w_ptr, s_ptr,
+            )
+            return out
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
@@ -1680,6 +1701,10 @@ def engram_gate(
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
     whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
+    if current_platform.is_out_of_tree():
+        return current_platform.apply_engram_gate(
+            x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
+        )
     # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
     # caller bug that ``fused_engram_gate`` asserts on, not a reason to fall back.
     if (

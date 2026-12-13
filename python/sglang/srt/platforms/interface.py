@@ -176,6 +176,23 @@ class SRTPlatform(DeviceMixin):
         """
         return {}
 
+    def register_host_memory(self, tensor, nbytes: int) -> int:
+        """Map a process-lifetime host allocation and return its device address."""
+        raise NotImplementedError("Platform does not support host mapping")
+
+    def apply_engram_gather(
+        self, weight, scale, indices, out, num_rows, dim, row_lo, block_size,
+        weight_dev_addr, scale_dev_addr,
+    ):
+        """Gather local E4M3 / E8M0 rows, zeroing ids outside this shard."""
+        raise NotImplementedError("Platform does not implement Engram gather")
+
+    def apply_engram_gate(
+        self, x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
+    ):
+        """Add the gated value to each stream."""
+        raise NotImplementedError("Platform does not implement Engram gate")
+
     def get_mhc_ops(self):
         """Return mix_stats, combine and post for the non-CUDA decoder."""
         raise NotImplementedError("Platform does not implement hyper-connections")
