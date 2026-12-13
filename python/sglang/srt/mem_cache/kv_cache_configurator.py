@@ -175,6 +175,7 @@ _KV_POOL_BASE_FOR_KIND: dict[str, type] = {
     "mha": MHATokenToKVPool,
     "mla": MLATokenToKVPool,
     "dsa": DSATokenToKVPool,
+    "dsv4": DeepSeekV4TokenToKVPool,
 }
 
 
@@ -1866,9 +1867,6 @@ class KVCacheConfigurator:
             )
 
         if is_compressed_kv_model:
-            reject_out_of_tree_path(
-                current_platform, subsystem="the DeepSeek-V4 KV pool"
-            )
             token_to_kv_pool = self._build_dsv4_kv_pool(
                 max_running_requests=sizes.max_running_requests,
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
@@ -2165,7 +2163,12 @@ class KVCacheConfigurator:
         # follows the same fixed ring ownership as GPU. Do not replace the
         # configurator's C4-SWA/C128-request budgets with a paged allocator
         # estimate: Atlas A3 cache_mode=2 consumes explicit flat state_locs.
-        if _is_npu:
+        if current_platform.is_out_of_tree():
+            pool_cls = self._resolve_kv_pool_class(
+                kind="dsv4", default=DeepSeekV4TokenToKVPool
+            )
+            kv_layout_kwargs = {}
+        elif _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
                 DSV4NPUTokenToKVPool,
             )
@@ -2255,6 +2258,8 @@ class KVCacheConfigurator:
     def _resolve_kv_pool_class(self, *, kind: KVPoolKind, default: type) -> type:
         pool_cls = current_platform.get_kv_pool_cls(kind=kind)
         if pool_cls is None:
+            if kind == "dsv4":
+                reject_out_of_tree_path(current_platform, subsystem="the DeepSeek-V4 KV pool")
             if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is None:
                 return default
             # No in-tree pool stores a registered dtype; refuse only when a builder
@@ -2274,6 +2279,8 @@ class KVCacheConfigurator:
                 f"{type(current_platform).__name__}.get_kv_pool_cls(kind={kind!r}) "
                 f"returned {pool_cls!r}; expected a subclass of {base.__name__}"
             )
+        if kind == "dsv4" and not callable(getattr(pool_cls, "paged_token_bytes", None)):
+            raise TypeError("Platform DSV4 pools must define paged_token_bytes")
         return pool_cls
 
     def _reject_registered_kv_cache_dtype(self, *, pool: str) -> None:

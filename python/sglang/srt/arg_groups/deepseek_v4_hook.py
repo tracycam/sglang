@@ -136,7 +136,16 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
     _resolve_engram_config(server_args)
 
-    if cfg.dsv4_attn_backend == "auto":
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        key = current_platform.get_dispatch_key_name()
+        if cfg.dsv4_attn_backend not in ("auto", key):
+            raise ValueError(f"Platform {key} requires its own DSV4 backend")
+        declare_resolution(
+            server_args, "apply_deepseek_v4_defaults", dsv4_attn_backend=key
+        )
+    elif cfg.dsv4_attn_backend == "auto":
         declare_resolution(
             server_args,
             "apply_deepseek_v4_defaults",

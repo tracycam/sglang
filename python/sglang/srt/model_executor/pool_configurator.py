@@ -1203,6 +1203,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
+    _platform_paged = False
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
@@ -1216,8 +1217,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             is_unified_kv_triton,
         )
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            DeepSeekV4TokenToKVPool,
             dsv4_unified_row_bytes,
         )
+        from sglang.srt.platforms import current_platform
 
         # Resolve the unified-kv gate before any sizing so the two cannot drift.
         self._unified = is_unified_kv_triton()
@@ -1231,20 +1234,31 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self._unified_row_bytes = dsv4_unified_row_bytes(
             self.qk_nope_head_dim, self.qk_rope_head_dim, self._unified_fp8
         )
-        if self._unified:
-            # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
-            self.kv_bytes = self._unified_row_bytes
-        elif get_exec().kernel.dsv4_attn_backend == "trtllm":
-            self.kv_bytes = self.attn_head_dim
+        self._platform_paged = current_platform.is_out_of_tree()
+        if self._platform_paged:
+            if self._unified or cfg.mla_layer_ids or get_memory().enable_hisparse:
+                raise ValueError("Platform DSV4 pools require ordinary paged storage")
+            platform_pool = kvc._resolve_kv_pool_class(
+                kind="dsv4", default=DeepSeekV4TokenToKVPool
+            )
+            self.kv_bytes, self.indexer_bytes_per_token = platform_pool.paged_token_bytes(
+                self.attn_head_dim, self.indexer_head_dim, kvc.kv_cache_dtype
+            )
         else:
-            # One FlashMLA-layout latent slot, in bytes.
-            self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
-        # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
-        # keeps the FP8 estimate.
-        self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim,
-            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
-        )
+            if self._unified:
+                # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
+                self.kv_bytes = self._unified_row_bytes
+            elif get_exec().kernel.dsv4_attn_backend == "trtllm":
+                self.kv_bytes = self.attn_head_dim
+            else:
+                # One FlashMLA-layout latent slot, in bytes.
+                self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
+            # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
+            # keeps the FP8 estimate.
+            self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
+                self.indexer_head_dim,
+                _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
         stage = range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
@@ -1298,10 +1312,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.num_layers_total = len(self.stage_compress_ratios)
-        # The low-ratio indexer pools are built with force_fp4=True
-        # (deepseek_v4_memory_pool), so they are fp4 whatever dtype c4 uses.
-        self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim, use_fp4_indexer=True
+        # In-tree low-ratio indexers force FP4. Platform pools own their layout.
+        self.low_ratio_index_bytes = (
+            self.indexer_bytes_per_token
+            if self._platform_paged
+            else get_dsv4_indexer_bytes_per_token(self.indexer_head_dim, use_fp4_indexer=True)
         )
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
@@ -1525,7 +1540,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
-        if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
+        if (
+            self._platform_paged
+            or self._unified
+            or _is_npu
+            or get_exec().kernel.dsv4_attn_backend == "trtllm"
+        ):
             return self.kv_bytes
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             resolve_compressed_kv_layout,

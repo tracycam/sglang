@@ -208,6 +208,11 @@ def create_qsa_backend(runner):
 
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        return current_platform.get_dsv4_attn_backend_cls()(runner)
+
     if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
         platform = "HIP" if _is_hip else "NPU"
         raise ValueError(

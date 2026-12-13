@@ -38,7 +38,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-KVPoolKind = Literal["mha", "mla", "dsa"]
+KVPoolKind = Literal["mha", "mla", "dsa", "dsv4"]
 
 _LEGACY_KV_POOL_HOOKS: dict[str, str] = {
     "mha": "get_mha_kv_pool_cls",
@@ -176,6 +176,10 @@ class SRTPlatform(DeviceMixin):
         """
         return {}
 
+    def get_dsv4_attn_backend_cls(self) -> type:
+        """Return the compressed-attention backend paired with the dsv4 pool."""
+        raise NotImplementedError("Platform does not implement compressed attention")
+
     def get_kv_pool_cls(self, *, kind: KVPoolKind) -> Optional[type]:
         """Return this platform's KV pool class for ``kind``, or None.
 
@@ -190,10 +194,16 @@ class SRTPlatform(DeviceMixin):
         means the in-tree class, which allocates on ``device`` and is
         correct for any torch device.
 
+        The dsv4 kind requires a DeepSeekV4TokenToKVPool subclass with
+        paged_token_bytes(head_dim, index_head_dim, dtype) returning the
+        main and index bytes per physical slot, including any row padding.
+
         A platform that still overrides the removed
         ``get_{mha,mla,dsa}_kv_pool_cls`` hooks is served from them, with a
         deprecation warning.
         """
+        if kind == "dsv4":
+            return None
         hook = _LEGACY_KV_POOL_HOOKS[kind]
         legacy = getattr(self, hook, None)
         if legacy is None:
