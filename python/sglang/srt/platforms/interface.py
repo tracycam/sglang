@@ -367,6 +367,22 @@ class SRTPlatform(DeviceMixin):
         """
         return "native"
 
+    # ------------------------------------------------------------------
+    # Hardware profiler lifecycle (optional OOT native profiler)
+    # ------------------------------------------------------------------
+
+    def start_hardware_profile(
+        self, output_dir: str, profile_id: str, rank: int
+    ) -> bool:
+        """Start a platform-native hardware profiler. Return True if handled."""
+        return False
+
+    def stop_hardware_profile(
+        self, output_dir: str, profile_id: str, rank: int
+    ) -> Optional[str]:
+        """Stop a platform-native hardware profiler and save its report. Return path or None."""
+        return None
+
 
 def require_out_of_tree_impl(
     platform: SRTPlatform, *, hook: str, subsystem: str

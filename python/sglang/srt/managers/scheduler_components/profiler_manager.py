@@ -179,6 +179,16 @@ class SchedulerProfilerManager:
             f"Profiling starts{stage_str}. Traces will be saved to: {self.torch_profiler_output_dir} (with profile id: {self.profile_id})",
         )
 
+        if current_platform.is_out_of_tree() and current_platform.start_hardware_profile(
+            str(self.torch_profiler_output_dir),
+            str(self.profile_id),
+            int(get_parallel().tp_rank),
+        ):
+            self._oot_hw_profiler_active = True
+            self.profile_in_progress = True
+            self._apply_detailed_annotations(self.detailed_annotations)
+            return ProfileReqOutput(success=True, message="Succeeded")
+
         activities = self.profiler_activities
         with_stack = self.torch_profiler_with_stack
         record_shapes = self.torch_profiler_record_shapes
@@ -337,6 +347,23 @@ class SchedulerProfilerManager:
 
         stage_suffix = f"-{stage.name}" if stage else ""
         logger.info("Stop profiling" + stage_suffix + "...")
+        if getattr(self, "_oot_hw_profiler_active", False):
+            tag = f"{stage_prefix}{self.profile_id}{stage_suffix}"
+            out_path = current_platform.stop_hardware_profile(
+                str(self.torch_profiler_output_dir),
+                tag,
+                int(get_parallel().tp_rank),
+            )
+            self._oot_hw_profiler_active = False
+            torch.distributed.barrier(self.dp_tp_cpu_group)
+            logger.info("Hardware profile saved to: %s", out_path)
+            self.profile_in_progress = False
+            self.profiler_start_forward_ct = None
+            self._apply_detailed_annotations(False)
+            return ProfileReqOutput(
+                success=True,
+                message=f"Succeeded: {out_path}" if out_path else "Succeeded",
+            )
         if self.torch_profiler is not None:
             self.torch_profiler.stop()
             if not _is_npu:
