@@ -29,6 +29,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     MAX_ROWS as DECODE_POST_COMBINE_MAX_ROWS,
@@ -330,8 +331,118 @@ def make_boundary(
 # ---------------------------------------------------------------------------
 
 
+class MhcMixStats(BaseFusedOp):
+    """Predict ``(pre, post, comb)`` hyper-connection coefficients via RMSNorm + Sinkhorn."""
+
+    def forward_native(self, hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
+        cfg = hc.cfg
+        T = int(x.shape[0])
+        M = int(cfg.mult)
+        if T == 0:
+            return (
+                torch.empty((0, M), dtype=torch.float32, device=x.device),
+                torch.empty((0, M), dtype=torch.float32, device=x.device),
+                torch.empty((0, M, M), dtype=torch.float32, device=x.device),
+            )
+        x_flat = x.flatten(1).float()
+        rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + cfg.rms_eps)
+        mixes = F.linear(x_flat, hc.fn.float()) * rsqrt
+        scale = hc.scale.float()
+        base = hc.base.float()
+        pre = torch.sigmoid(mixes[:, :M] * scale[0] + base[:M]) + cfg.eps
+        post = 2.0 * torch.sigmoid(mixes[:, M : 2 * M] * scale[1] + base[M : 2 * M])
+        comb = (mixes[:, 2 * M :] * scale[2] + base[2 * M :]).view(T, M, M)
+        comb = torch.exp(comb - comb.amax(dim=-1, keepdim=True))
+        comb = comb / comb.sum(dim=-1, keepdim=True) + cfg.eps
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + cfg.eps)
+        for _ in range(cfg.sinkhorn_iters - 1):
+            comb = comb / (comb.sum(dim=-1, keepdim=True) + cfg.eps)
+            comb = comb / (comb.sum(dim=-2, keepdim=True) + cfg.eps)
+        return pre, post, comb
+
+
+class MhcCombine(BaseFusedOp):
+    """Collapse ``M`` residual streams with per-stream weights: ``sum_m pre[m] * x[m]``."""
+
+    def forward_native(
+        self, x_flat: torch.Tensor, apply_pre: torch.Tensor
+    ) -> torch.Tensor:
+        T = int(apply_pre.shape[0])
+        M = int(apply_pre.shape[1])
+        H = int(x_flat.shape[-1]) // M if x_flat.dim() == 2 else int(x_flat.shape[-1])
+        if T == 0:
+            return x_flat.new_empty((0, H))
+        x_3d = x_flat.view(T, M, H).float()
+        return (apply_pre.float().unsqueeze(-1) * x_3d).sum(dim=1).to(x_flat.dtype)
+
+
+class MhcPost(BaseFusedOp):
+    """Rebuild ``M`` residual streams: ``R'[i] = post[i] * x + sum_j comb[j, i] * R[j]``."""
+
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb: torch.Tensor,
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return torch.empty_like(residual)
+        return (
+            post_mix.float().unsqueeze(-1) * x.float().unsqueeze(1)
+            + (comb.float().unsqueeze(-1) * residual.float().unsqueeze(2)).sum(dim=1)
+        ).to(x.dtype)
+
+
+class MhcHead(BaseFusedOp):
+    """Final mHC readout collapsing ``M`` streams before the output RMSNorm."""
+
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        norm_eps: float,
+        hc_eps: float,
+    ) -> torch.Tensor:
+        shape, dtype = x.size(), x.dtype
+        if x.numel() == 0:
+            return torch.empty((*shape[:-2], shape[-1]), dtype=dtype, device=x.device)
+        x_flat = x.flatten(-2).float()
+        rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + norm_eps)
+        mixes = F.linear(x_flat, hc_fn.float()) * rsqrt
+        pre = torch.sigmoid(mixes * hc_scale.float() + hc_base.float()) + hc_eps
+        y = torch.sum(pre.unsqueeze(-1) * x_flat.view(shape), dim=-2)
+        return y.to(dtype)
+
+
+_MHC_MIX_STATS_OP = MhcMixStats()
+_MHC_COMBINE_OP = MhcCombine()
+_MHC_POST_OP = MhcPost()
+_MHC_HEAD_OP = MhcHead()
+
+
+def mhc_combine_op(x_flat: torch.Tensor, apply_pre: torch.Tensor) -> torch.Tensor:
+    return _MHC_COMBINE_OP(x_flat, apply_pre)
+
+
+def mhc_head_op(
+    x: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    *,
+    norm_eps: float,
+    hc_eps: float,
+) -> torch.Tensor:
+    return _MHC_HEAD_OP(x, hc_fn, hc_scale, hc_base, norm_eps, hc_eps)
+
+
 def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
-    if not cfg.pre_from_prev:
+    from sglang.srt.platforms import current_platform
+
+    if not cfg.pre_from_prev or current_platform.is_out_of_tree():
         return False
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
@@ -362,7 +473,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     from sglang.srt.platforms import current_platform
 
     if current_platform.is_out_of_tree():
-        return current_platform.get_mhc_ops().mix_stats(hc, x)
+        return _MHC_MIX_STATS_OP(hc, x)
 
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats,
@@ -542,7 +653,7 @@ def _combine(
     if apply_pre is None:
         return norm(x[:, 0, :])
     if current_platform.is_out_of_tree():
-        return norm(current_platform.get_mhc_ops().combine(x_flat, apply_pre))
+        return norm(_MHC_COMBINE_OP(x_flat, apply_pre))
 
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
@@ -602,7 +713,7 @@ def post(
     from sglang.srt.platforms import current_platform
 
     if current_platform.is_out_of_tree():
-        return current_platform.get_mhc_ops().post(x, residual, post_mix, comb)
+        return _MHC_POST_OP(x, residual, post_mix, comb)
 
     if _is_npu:
         from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4

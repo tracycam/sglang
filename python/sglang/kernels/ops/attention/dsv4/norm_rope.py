@@ -139,6 +139,61 @@ def _jit_main_q_indexer_rope_hadamard_fp4_quant_module(dtype: torch.dtype):
     )
 
 
+from sglang.kernels.fused_op import BaseFusedOp
+
+
+class DSV4RopeTail(BaseFusedOp):
+    """Apply (inverse) rotary position embeddings to the trailing ``rope_dim`` features."""
+
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+        inverse: bool = False,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        if x.numel() == 0:
+            return x if inplace else x.clone()
+        freqs_real = (
+            torch.view_as_real(freqs_cis).flatten(-2)
+            if freqs_cis.is_complex()
+            else freqs_cis
+        )
+        rope_dim = int(freqs_real.shape[-1])
+        f = freqs_real[positions] if positions is not None else freqs_real
+        f = f.float().unflatten(-1, (-1, 2))
+        cos, sin = f[..., 0], f[..., 1]
+        if inverse:
+            sin = -sin
+        view_shape = (x.shape[0], *([1] * (x.ndim - 2)), rope_dim // 2)
+        cos = cos.view(view_shape)
+        sin = sin.view(view_shape)
+        tail = x[..., -rope_dim:].float().unflatten(-1, (-1, 2))
+        re = tail[..., 0] * cos - tail[..., 1] * sin
+        im = tail[..., 0] * sin + tail[..., 1] * cos
+        rotated = torch.stack((re, im), dim=-1).flatten(-2).to(x.dtype)
+        if inplace:
+            x[..., -rope_dim:].copy_(rotated)
+            return x
+        if rope_dim == x.shape[-1]:
+            return rotated
+        return torch.cat((x[..., :-rope_dim], rotated), dim=-1)
+
+
+_DSV4_ROPE_TAIL_OP = DSV4RopeTail()
+
+
+def dsv4_rope_tail(
+    x: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    positions: Optional[torch.Tensor] = None,
+    inverse: bool = False,
+    inplace: bool = False,
+) -> torch.Tensor:
+    return _DSV4_ROPE_TAIL_OP(x, freqs_cis, positions, inverse, inplace)
+
+
 def fused_rope_inplace(
     q: torch.Tensor,
     k: Optional[torch.Tensor],
@@ -155,6 +210,17 @@ def fused_rope_inplace(
         positions: [batch_size] int32 or int64, indices into freqs_cis
         inverse: if True, apply inverse rotation (conjugate freqs)
     """
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        q_rot = _DSV4_ROPE_TAIL_OP(q, freqs_cis, positions, inverse, True)
+        if q_rot is not q:
+            q.copy_(q_rot)
+        if k is not None:
+            k_rot = _DSV4_ROPE_TAIL_OP(k, freqs_cis, positions, inverse, True)
+            if k_rot is not k:
+                k.copy_(k_rot)
+        return
     if _is_hip or _is_xpu:
         from sglang.kernels.ops.attention.dsv4.rope import (
             apply_rotary_emb_triton,
@@ -177,6 +243,16 @@ def fused_norm_rope_inplace(
     freq_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> None:
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        if kv.numel() == 0:
+            return
+        x = kv.float()
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + float(eps)) * weight.float()
+        x_norm = x.to(kv.dtype)
+        kv.copy_(_DSV4_ROPE_TAIL_OP(x_norm, freq_cis, positions, False, True))
+        return
     freq_cis = torch.view_as_real(freq_cis).flatten(-2)
     module = _jit_fused_norm_rope_module(kv.dtype, kv.shape[-1], freq_cis.shape[-1])
     module.forward(
@@ -197,6 +273,17 @@ def fused_q_norm_rope(
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
 ) -> None:
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        if q_input.numel() == 0:
+            return
+        x = q_input
+        if eps is not None:
+            xf = x.float()
+            x = (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + float(eps))).to(x.dtype)
+        q_output.copy_(_DSV4_ROPE_TAIL_OP(x, freqs_cis, positions, False, False).to(q_output.dtype))
+        return
     # Reuse the BF16 kernel and preserve its rounding before FP8 conversion.
     # Keep the temporary separate from q_input: callers may reuse the input.
     fp8_output = q_output if q_output.dtype == torch.float8_e4m3fn else None

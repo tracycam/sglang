@@ -43,9 +43,15 @@ def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):
         return rope_tail_fake_quant_fp4(
             x, freqs, rope_dim, compressed_kv=compressed_kv, positions=positions
         )
+    quant = fake_quant_compressed_kv if compressed_kv else fake_quant_fp4
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        from sglang.kernels.ops.attention.dsv4.norm_rope import dsv4_rope_tail
+
+        return quant(dsv4_rope_tail(x, freqs, positions, False))
     if positions is not None:
         freqs = freqs[positions]
-    quant = fake_quant_compressed_kv if compressed_kv else fake_quant_fp4
     return quant(rope_tail(x, freqs, rope_dim))
 
 
@@ -103,6 +109,12 @@ def rope_tail(
     x: torch.Tensor, freqs: torch.Tensor, rope_dim: int, inverse: bool = False
 ) -> torch.Tensor:
     """Rotate the last rope_dim features of x with complex freqs [T, rope_dim // 2]."""
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        from sglang.kernels.ops.attention.dsv4.norm_rope import dsv4_rope_tail
+
+        return dsv4_rope_tail(x, freqs, None, inverse)
     head, tail = x[..., :-rope_dim], x[..., -rope_dim:]
     tc = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)).contiguous())
     f = freqs.conj() if inverse else freqs

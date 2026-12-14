@@ -300,6 +300,10 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale) takes 128x128
     block scales, and on ROCm V4.1's 32x32 where _hip allows it; any other layout
     dequantizes wo_a to bf16 at load."""
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        return False
     if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
         return False
     block = quant_config.weight_block_size
@@ -581,12 +585,18 @@ def _apply_wo_a_bf16_matmul(
         return _wo_a_bf16_bmm_token_major(o, wo_a)
     # The DSpark draft runs its block as target verify past 384 rows and with any
     # group count (8 without attention TP); the strided bmm still matches einsum.
+    from sglang.srt.platforms import current_platform
+
     if (
-        fast_path
-        and _is_cuda
-        and is_target_verify
-        and o.shape[0] > 0
-        and get_platform().is_blackwell
+        (
+            fast_path
+            and _is_cuda
+            and is_target_verify
+            and get_platform().is_blackwell
+        )
+        or current_platform.is_out_of_tree()
+    ) and (
+        o.shape[0] > 0
         and o.dtype == wo_a.dtype == torch.bfloat16
         and o.stride(2) == 1
         and wo_a.is_contiguous()
@@ -1271,7 +1281,14 @@ class MqaAttentionBase(nn.Module):
                     meta.q_pad_buffer = buf
                 except (AttributeError, TypeError):
                     pass
-        if meta is not None and torch.cuda.is_current_stream_capturing():
+        from sglang.srt.platforms import current_platform
+
+        is_capturing = (
+            get_is_capture_mode()
+            if current_platform.is_out_of_tree()
+            else torch.cuda.is_current_stream_capturing()
+        )
+        if meta is not None and is_capturing:
             try:
                 meta.q_pad_captured = True
             except (AttributeError, TypeError):
@@ -1843,12 +1860,19 @@ class MQALayer(MqaAttentionBase):
                     positions,
                 )
                 return q_out
-            fused_rope_inplace(
-                q[..., -self.qk_rope_head_dim :],
-                None,
-                self.freqs_cis,
-                positions=positions,
-            )
+            from sglang.srt.platforms import current_platform
+
+            if current_platform.is_out_of_tree():
+                from sglang.kernels.ops.attention.dsv4.norm_rope import dsv4_rope_tail
+
+                q = dsv4_rope_tail(q, self.freqs_cis, positions, False, True)
+            else:
+                fused_rope_inplace(
+                    q[..., -self.qk_rope_head_dim :],
+                    None,
+                    self.freqs_cis,
+                    positions=positions,
+                )
             if q_out is None:
                 return q
             q_out.copy_(q)
@@ -3063,13 +3087,22 @@ class MQALayer(MqaAttentionBase):
                 )
             elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
                 # The fused path folds this in; it must not run twice.
-                fused_rope_inplace(
-                    o[..., -self.qk_rope_head_dim :],
-                    None,
-                    self.freqs_cis,
-                    positions=positions,
-                    inverse=True,
-                )
+                from sglang.srt.platforms import current_platform
+
+                if current_platform.is_out_of_tree():
+                    from sglang.kernels.ops.attention.dsv4.norm_rope import (
+                        dsv4_rope_tail,
+                    )
+
+                    o = dsv4_rope_tail(o, self.freqs_cis, positions, True, True)
+                else:
+                    fused_rope_inplace(
+                        o[..., -self.qk_rope_head_dim :],
+                        None,
+                        self.freqs_cis,
+                        positions=positions,
+                        inverse=True,
+                    )
 
             o = o.view(o.shape[0], self.n_local_groups, -1)
 
@@ -3485,7 +3518,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         if current_platform.is_out_of_tree():
             hc = mhc.HcSubLayer(self.hc_cfg, hc_fn, hc_scale, hc_base, norm)
             pre, post, comb = mhc.mix_stats(hc, x)
-            y = current_platform.get_mhc_ops().combine(x.flatten(1), pre)
+            y = mhc.mhc_combine_op(x.flatten(1), pre)
             return y, post, comb, False
 
         @compile_in_capture_mode
@@ -4088,6 +4121,17 @@ class DeepseekV4Model(nn.Module):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ):
+        from sglang.srt.platforms import current_platform
+
+        if current_platform.is_out_of_tree():
+            return mhc.mhc_head_op(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+            )
         if x.numel() > 0:
             if _is_xpu:
                 return get_mhc_ops().fused_hc_head(
@@ -4763,12 +4807,17 @@ class DeepseekV4Model(nn.Module):
         pre_hc_head = hidden_states.flatten(1)
 
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import mhc_combine
+            from sglang.srt.platforms import current_platform
 
-            # The kernel widens each element to fp32 as it loads it.
-            hidden_states = mhc_combine(
-                pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
-            )
+            if current_platform.is_out_of_tree():
+                hidden_states = mhc.mhc_combine_op(pre_hc_head, last_pre)
+            else:
+                from sglang.kernels.ops.layernorm.mhc import mhc_combine
+
+                # The kernel widens each element to fp32 as it loads it.
+                hidden_states = mhc_combine(
+                    pre_hc_head, last_pre, self.hc_mult, hidden_states.dtype
+                )
         else:
             hidden_states = self.hc_head(
                 hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base
@@ -5447,7 +5496,14 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        from sglang.srt.platforms import current_platform
+
+        if (
+            _is_npu
+            or _is_xpu
+            or current_platform.is_out_of_tree()
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),

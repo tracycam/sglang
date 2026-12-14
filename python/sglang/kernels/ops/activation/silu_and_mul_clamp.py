@@ -3,7 +3,9 @@
 from typing import Optional
 
 import torch
+import torch.nn.functional as F
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -13,6 +15,43 @@ from sglang.kernels.jit.utils import (
 from sglang.srt.utils import is_xpu
 
 _is_xpu = is_xpu()
+
+
+class SiluAndMulClamp(BaseFusedOp):
+    """Clamped SwiGLU: ``silu(min(gate, limit)) * clamp(up, -limit, limit)``."""
+
+    def forward_native(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        swiglu_limit: float,
+    ) -> None:
+        gate, up = input.chunk(2, dim=-1)
+        limit = float(swiglu_limit)
+        y = F.silu(gate.float().clamp(max=limit)) * up.float().clamp(-limit, limit)
+        output.copy_(y.to(output.dtype))
+
+    def forward_xpu(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        swiglu_limit: float,
+    ) -> None:
+        from sgl_kernel import silu_and_mul_clamp as _xpu_silu_and_mul_clamp
+
+        _xpu_silu_and_mul_clamp(input, output, float(swiglu_limit))
+
+    def forward_cuda(
+        self,
+        input: torch.Tensor,
+        output: torch.Tensor,
+        swiglu_limit: float,
+    ) -> None:
+        module = _jit_silu_and_mul_clamp_module(input.dtype)
+        module.run(input, output, float(swiglu_limit))
+
+
+_SILU_AND_MUL_CLAMP_OP = SiluAndMulClamp()
 
 
 def make_name(name: str) -> str:
@@ -59,13 +98,7 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
-    if _is_xpu:
-        from sgl_kernel import silu_and_mul_clamp
-
-        silu_and_mul_clamp(input, output, float(swiglu_limit))
-    else:
-        module = _jit_silu_and_mul_clamp_module(input.dtype)
-        module.run(input, output, float(swiglu_limit))
+    _SILU_AND_MUL_CLAMP_OP(input, output, float(swiglu_limit))
 
 
 def silu_and_mul_contig_post_quant(
