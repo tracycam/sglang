@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
+
 
 @triton.jit
 def _head_product(
@@ -109,32 +111,49 @@ def _reduce_32_heads(
     tl.store(output + row * width + columns, result, columns < width)
 
 
+class IndexScoreReduceOp(BaseFusedOp):
+    """Fused weighted ReLU head reduction: sum_h(relu(scores[:, h, :]) * weights[:, h]).float()."""
+
+    def forward_native(
+        self, scores: torch.Tensor, weights: torch.Tensor
+    ) -> torch.Tensor:
+        return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
+
+    def forward_cuda(
+        self, scores: torch.Tensor, weights: torch.Tensor
+    ) -> torch.Tensor:
+        rows, heads, width = scores.shape
+        # Width 1 uses a different Torch reduction order; width 0 has no columns.
+        if (
+            not scores.is_cuda
+            or torch.version.hip is not None
+            or scores.dtype != torch.bfloat16
+            or weights.dtype != torch.bfloat16
+            or heads != 32
+            or width <= 1
+            # Head-contiguous layouts also use Torch's parallel reduction order.
+            or scores.stride(1) <= scores.stride(2)
+        ):
+            return self.forward_native(scores, weights)
+        out = torch.empty((rows, width), device=scores.device, dtype=torch.float32)
+        if rows:
+            _reduce_32_heads[(rows, triton.cdiv(width, 256))](
+                scores,
+                weights,
+                out,
+                width,
+                *scores.stride(),
+                *weights.stride(),
+                256,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        return out
+
+
+_INDEX_SCORE_REDUCE_OP = IndexScoreReduceOp()
+
+
 def reduce_head_scores(scores: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
     assert scores.ndim == 3 and weights.shape == scores.shape[:2]
-    rows, heads, width = scores.shape
-    # Width 1 uses a different Torch reduction order; width 0 has no columns.
-    if (
-        not scores.is_cuda
-        or torch.version.hip is not None
-        or scores.dtype != torch.bfloat16
-        or weights.dtype != torch.bfloat16
-        or heads != 32
-        or width <= 1
-        # Head-contiguous layouts also use Torch's parallel reduction order.
-        or scores.stride(1) <= scores.stride(2)
-    ):
-        return (scores.relu() * weights.unsqueeze(-1)).sum(dim=1).float()
-    out = torch.empty((rows, width), device=scores.device, dtype=torch.float32)
-    if rows:
-        _reduce_32_heads[(rows, triton.cdiv(width, 256))](
-            scores,
-            weights,
-            out,
-            width,
-            *scores.stride(),
-            *weights.stride(),
-            256,
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
-    return out
+    return _INDEX_SCORE_REDUCE_OP(scores, weights)
