@@ -37,7 +37,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_cuda_alike, is_hip, is_xpu
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -615,38 +615,62 @@ from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 from sglang.srt.distributed.utils import all_gather_single
 
 
-# TODO: write c++ kernel for cpu
-def memcpy_cpu(dst, src, dim, offset, sz, offset_src):
+def memcpy_torch(dst, src, dim, offset, sz, offset_src):
     assert dim == 0, "Only dim=0 supported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
 
     total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
-    dst_start, src_start = 0, 0
-
-    if offset_src:
-        # src[offset:] → dst[0:]
-        src_start = offset
-        dst_start = 0
-    else:
-        # src[0:] → dst[offset:]
-        src_start = 0
-        dst_start = offset
-
-    dst_end = min(dst_start + sz, total_rows_dst)
-    src_end = min(src_start + sz, total_rows_src)
-    actual_sz = min(dst_end - dst_start, src_end - src_start)
-
-    if actual_sz <= 0:
+    if total_rows_dst == 0 or total_rows_src == 0:
         return
 
-    dst[dst_start : dst_start + actual_sz].copy_(src[src_start : src_start + actual_sz])
+    if not isinstance(offset, torch.Tensor) and not isinstance(sz, torch.Tensor):
+        off_i, sz_i = int(offset), int(sz)
+        dst_start, src_start = (0, off_i) if offset_src else (off_i, 0)
+        dst_end = min(dst_start + sz_i, total_rows_dst)
+        src_end = min(src_start + sz_i, total_rows_src)
+        actual_sz = min(dst_end - dst_start, src_end - src_start)
+        if actual_sz > 0:
+            dst[dst_start : dst_start + actual_sz].copy_(
+                src[src_start : src_start + actual_sz]
+            )
+        return
+
+    # Capture-safe zero-sync on-device path when offset/sz are device tensors.
+    dev = dst.device
+    off_t = (
+        offset.to(device=dev, dtype=torch.int64).reshape(())
+        if isinstance(offset, torch.Tensor)
+        else torch.tensor(int(offset), device=dev, dtype=torch.int64)
+    )
+    sz_t = (
+        sz.to(device=dev, dtype=torch.int64).reshape(())
+        if isinstance(sz, torch.Tensor)
+        else torch.tensor(int(sz), device=dev, dtype=torch.int64)
+    )
+    j = torch.arange(total_rows_dst, device=dev, dtype=torch.int64)
+    if offset_src:
+        # src[offset : offset + sz] -> dst[0 : sz]
+        src_idx_raw = off_t + j
+        valid = (j < sz_t) & (src_idx_raw >= 0) & (src_idx_raw < total_rows_src)
+    else:
+        # src[0 : sz] -> dst[offset : offset + sz]
+        src_idx_raw = j - off_t
+        valid = (src_idx_raw >= 0) & (src_idx_raw < sz_t) & (src_idx_raw < total_rows_src)
+    src_idx = src_idx_raw.clamp(0, total_rows_src - 1)
+    gathered = src.index_select(0, src_idx)
+    mask = valid.view(total_rows_dst, *([1] * (dst.ndim - 1)))
+    dst.copy_(torch.where(mask, gathered, dst))
 
 
-memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
+memcpy_cpu = memcpy_torch
+memcpy_func = memcpy_triton if is_cuda_alike() else memcpy_torch
 
 
 def memcpy(dst, src, dim, offset, sz, offset_src):
-    memcpy_func(dst, src, dim, offset, sz, offset_src)
+    if dst.is_cuda and src.is_cuda:
+        memcpy_func(dst, src, dim, offset, sz, offset_src)
+    else:
+        memcpy_torch(dst, src, dim, offset, sz, offset_src)
 
 
 def _cp_shard_rows(
@@ -842,6 +866,11 @@ def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     rows, topk = topk_ids.shape
     if max_len <= 0 or rows != counts.shape[0] * max_len:
         # Layout mismatch (e.g. non-DP or logits-path caller): do nothing.
+        return
+    if not topk_ids.is_cuda:
+        row_idx = torch.arange(rows, device=topk_ids.device, dtype=counts.dtype)
+        valid = (row_idx % max_len) < counts.index_select(0, row_idx // max_len)
+        topk_ids.masked_fill_(~valid.unsqueeze(1), -1)
         return
     _mask_dp_pad_topk_ids_kernel[(rows,)](
         topk_ids,

@@ -952,10 +952,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             if self.hc_pre_from_prev_sublayer:
                 pre, x = x.pre, x.residual
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import mhc_combine
+            from sglang.srt.models.deepseek_v4_mhc import _MHC_COMBINE_OP
 
-            # The kernel widens each element to fp32 as it loads it.
-            x = mhc_combine(x.flatten(1), pre, self.hc_mult, x.dtype)
+            x = _MHC_COMBINE_OP(x.flatten(1), pre)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
     def collapse_hc_head(self, x: torch.Tensor) -> torch.Tensor:

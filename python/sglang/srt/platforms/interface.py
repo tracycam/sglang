@@ -290,6 +290,10 @@ class SRTPlatform(DeviceMixin):
         """Whether this platform supports the named speculative algorithm."""
         return False
 
+    def is_current_stream_capturing(self) -> bool:
+        """Whether this platform's current device stream is capturing a graph."""
+        return False
+
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str
     ) -> bool:

@@ -159,10 +159,16 @@ class DsparkDraftSampler:
         if self.step_logits is None:
             # The runner's warmup calls the tail eagerly before capture.
             # torch.cuda's capture query raises on XPU builds.
+            from sglang.srt.platforms import current_platform
+
             capturing = (
-                torch.xpu.is_current_stream_capturing()
-                if _is_xpu
-                else torch.cuda.is_current_stream_capturing()
+                current_platform.is_current_stream_capturing()
+                if current_platform.is_out_of_tree()
+                else (
+                    torch.xpu.is_current_stream_capturing()
+                    if _is_xpu
+                    else torch.cuda.is_current_stream_capturing()
+                )
             )
             assert not capturing
             width = _step_logits_width(self.model, self.sharded_accept)

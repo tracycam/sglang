@@ -391,15 +391,27 @@ def _local_decode_cuda_graph_vote(
     *,
     local_batch: Optional[ScheduleBatch],
     disable_cuda_graph: bool,
+    attn_backend=None,
+    spec_extra_tokens: int = 0,
 ) -> bool:
     """This rank's vote for the decode graph (min-reduced across dp ranks)."""
     if disable_cuda_graph:
         return False
-    return (
+    if (
         local_batch is None
-        or local_batch.forward_mode.is_decode_or_idle()
+        or local_batch.forward_mode.is_idle()
         or local_batch.forward_mode.is_prebuilt()
-    )
+    ):
+        return True
+    if not local_batch.forward_mode.is_decode():
+        return False
+    limit = getattr(attn_backend, "graph_kv_bucket_len", None)
+    if limit is not None:
+        lengths = getattr(local_batch, "seq_lens_cpu", None)
+        if lengths is not None and lengths.numel() > 0:
+            if int(lengths.max()) + spec_extra_tokens > limit:
+                return False
+    return True
 
 
 def _local_prefill_cuda_graph_vote(
@@ -633,7 +645,14 @@ def prepare_mlp_sync_batch_raw(
         )
 
     can_run_decode_cuda_graph = _local_decode_cuda_graph_vote(
-        local_batch=local_batch, disable_cuda_graph=disable_cuda_graph
+        local_batch=local_batch,
+        disable_cuda_graph=disable_cuda_graph,
+        attn_backend=getattr(model_runner, "attn_backend", None),
+        spec_extra_tokens=int(
+            getattr(model_runner.attn_backend, "speculative_num_draft_tokens", 0) or 0
+        )
+        if getattr(model_runner, "attn_backend", None) is not None
+        else 0,
     )
     can_run_draft_cuda_graph = _spec_input_cuda_graph_compatible(local_batch)
     breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)

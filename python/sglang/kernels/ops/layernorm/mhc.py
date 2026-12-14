@@ -2772,6 +2772,9 @@ def mhc_combine(
     assert x_flat.stride(1) == 1
     m = x_flat.shape[0]
     h = x_flat.shape[1] // hc
+    if not x_flat.is_cuda:
+        y = (x_flat.view(m, hc, h).float() * pre.float().unsqueeze(-1)).sum(dim=1)
+        return y.to(out_dtype)
     y = torch.empty((m, h), dtype=out_dtype, device=x_flat.device)
     block_h = 1024
     _mhc_combine_kernel[(m, triton.cdiv(h, block_h))](

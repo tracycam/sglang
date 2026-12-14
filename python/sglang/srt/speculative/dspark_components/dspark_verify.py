@@ -759,8 +759,12 @@ class DsparkVerifyEpilogue:
             out_cache_loc=forward_batch.out_cache_loc,
             positions=forward_batch.positions,
         )
+        from sglang.srt.platforms import current_platform
+
         capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            current_platform.is_current_stream_capturing()
+            if current_platform.is_out_of_tree()
+            else (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
         )
         if capturing:
             self.static_io[bs] = io
@@ -912,11 +916,14 @@ class DsparkVerifyEpilogue:
 
     def _log_accept_tail(self, bs: int) -> None:
         """Once per captured batch size, from the branch that launches the kernel."""
-        if (
-            bs in self._accept_tail_logged
-            or not torch.cuda.is_available()
-            or not torch.cuda.is_current_stream_capturing()
-        ):
+        from sglang.srt.platforms import current_platform
+
+        capturing = (
+            current_platform.is_current_stream_capturing()
+            if current_platform.is_out_of_tree()
+            else (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        )
+        if bs in self._accept_tail_logged or not capturing:
             return
         self._accept_tail_logged.add(bs)
         logger.info(
@@ -949,9 +956,14 @@ class DsparkVerifyEpilogue:
         if self.commit_ctx is None:
             return
         if self.future_relay is None:
-            assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-            ), "the future relay is built at a warmup, before capture"
+            from sglang.srt.platforms import current_platform
+
+            capturing = (
+                current_platform.is_current_stream_capturing()
+                if current_platform.is_out_of_tree()
+                else (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            )
+            assert not capturing, "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
                 device=req_pool_indices.device,
