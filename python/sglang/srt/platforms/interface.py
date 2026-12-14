@@ -180,26 +180,10 @@ class SRTPlatform(DeviceMixin):
         """Map a process-lifetime host allocation and return its device address."""
         raise NotImplementedError("Platform does not support host mapping")
 
-    def apply_engram_gather(
-        self, weight, scale, indices, out, num_rows, dim, row_lo, block_size,
-        weight_dev_addr, scale_dev_addr,
-    ):
-        """Gather local E4M3 / E8M0 rows, zeroing ids outside this shard."""
-        raise NotImplementedError("Platform does not implement Engram gather")
-
-    def apply_engram_gate(
-        self, x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
-    ):
-        """Add the gated value to each stream."""
-        raise NotImplementedError("Platform does not implement Engram gate")
-
-    def get_mhc_ops(self):
-        """Return mix_stats, combine and post for the non-CUDA decoder."""
-        raise NotImplementedError("Platform does not implement hyper-connections")
-
-    def get_dsv4_attn_backend_cls(self) -> type:
-        """Return the compressed-attention backend paired with the dsv4 pool."""
-        raise NotImplementedError("Platform does not implement compressed attention")
+    def host_mapping_is_hugepage(self, dev_addr: int) -> Optional[bool]:
+        """Return whether a registered host mapping uses device hugepage PMMU entries,
+        or None when the platform does not report device page-size placement."""
+        return None
 
     def get_kv_pool_cls(self, *, kind: KVPoolKind) -> Optional[type]:
         """Return this platform's KV pool class for ``kind``, or None.
@@ -267,10 +251,6 @@ class SRTPlatform(DeviceMixin):
         self,
     ) -> Optional[Callable[..., torch.Tensor]]:
         """Return a platform implementation for speculative KV-cache locations."""
-        return None
-
-    def get_speculative_tree_reconstruction_fn(self) -> Optional[Callable[..., None]]:
-        """Return the device operator writing NGRAM positions and tree links."""
         return None
 
     def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:

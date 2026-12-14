@@ -155,6 +155,150 @@ def reconstruct_indices_from_tree_mask_triton(
     )
 
 
+def reconstruct_indices_from_tree_mask_native(
+    tree_mask: torch.Tensor,
+    verified_seq_len: torch.Tensor,
+    positions: torch.Tensor,
+    retrieve_index: torch.Tensor,
+    retrieve_next_token: torch.Tensor,
+    retrieve_next_sibling: torch.Tensor,
+    batch_size: int,
+    draft_token_num: int,
+) -> None:
+    """Pure-PyTorch zero-sync reference matching ``_reconstruct_tree_mask_kernel``."""
+    bs = int(batch_size)
+    k = int(draft_token_num)
+    if bs <= 0 or k <= 0:
+        return
+    dev = positions.device
+    mask_3d = tree_mask.view(bs, k, k).bool()
+    node = torch.arange(k, device=dev, dtype=torch.int32)
+    earlier = node[:, None] > node[None, :]  # [k, k]: entry [i, j] is (j < i)
+    ancestors = mask_3d & earlier.unsqueeze(0)  # [bs, k, k]
+    ancestors_i = ancestors.to(torch.int32)
+
+    depths = ancestors_i.sum(dim=-1).to(torch.int64)
+    pos_2d = verified_seq_len[:bs].to(torch.int64).unsqueeze(1) + depths
+    positions[: bs * k].copy_(pos_2d.reshape(-1).to(positions.dtype))
+
+    idx_2d = torch.arange(bs * k, dtype=retrieve_index.dtype, device=dev).view(bs, k)
+    has_anc = ancestors.any(dim=-1)
+    parent = torch.where(
+        has_anc,
+        (ancestors_i * node).float().argmax(dim=-1).to(torch.int32),
+        torch.tensor(-1, dtype=torch.int32, device=dev),
+    )
+
+    anc_t = ancestors.transpose(1, 2)  # [bs, k, k]: [b, tid, r]
+    has_child = anc_t.any(dim=-1)
+    first_child = anc_t.float().argmax(dim=-1)
+    next_token = torch.where(has_child, first_child, -1)
+
+    same_parent = (
+        (parent[:, :, None] == parent[:, None, :])
+        & earlier.T.unsqueeze(0)
+        & (parent[:, :, None] >= 0)
+    )
+    has_sibling = same_parent.any(dim=-1)
+    first_sibling = same_parent.float().argmax(dim=-1)
+    next_sibling = torch.where(has_sibling, first_sibling, -1)
+
+    if retrieve_index.ndim == 1:
+        retrieve_index[: bs * k].copy_(idx_2d.reshape(-1))
+        retrieve_next_token[: bs * k].copy_(
+            next_token.reshape(-1).to(retrieve_next_token.dtype)
+        )
+        retrieve_next_sibling[: bs * k].copy_(
+            next_sibling.reshape(-1).to(retrieve_next_sibling.dtype)
+        )
+    else:
+        retrieve_index[:bs, :k].copy_(idx_2d)
+        retrieve_next_token[:bs, :k].copy_(next_token.to(retrieve_next_token.dtype))
+        retrieve_next_sibling[:bs, :k].copy_(
+            next_sibling.to(retrieve_next_sibling.dtype)
+        )
+
+
+from sglang.kernels.fused_op import BaseFusedOp
+
+
+class ReconstructTreeFromMask(BaseFusedOp):
+    """Multi-platform tree-mask metadata reconstruction operator."""
+
+    def forward_native(
+        self,
+        tree_mask: torch.Tensor,
+        verified_seq_len: torch.Tensor,
+        positions: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        batch_size: int,
+        draft_token_num: int,
+    ) -> None:
+        reconstruct_indices_from_tree_mask_native(
+            tree_mask,
+            verified_seq_len,
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            batch_size,
+            draft_token_num,
+        )
+
+    def forward_xpu(
+        self,
+        tree_mask: torch.Tensor,
+        verified_seq_len: torch.Tensor,
+        positions: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        batch_size: int,
+        draft_token_num: int,
+    ) -> None:
+        reconstruct_indices_from_tree_mask_triton(
+            tree_mask,
+            verified_seq_len,
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            batch_size,
+            draft_token_num,
+        )
+
+    def forward_cuda(
+        self,
+        tree_mask: torch.Tensor,
+        verified_seq_len: torch.Tensor,
+        positions: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        batch_size: int,
+        draft_token_num: int,
+    ) -> None:
+        from sglang.kernels.ops.speculative.tree import (
+            reconstruct_indices_from_tree_mask,
+        )
+
+        reconstruct_indices_from_tree_mask(
+            tree_mask,
+            verified_seq_len,
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            batch_size,
+            draft_token_num,
+        )
+
+
+_RECONSTRUCT_TREE_OP = ReconstructTreeFromMask()
+
+
 def reconstruct_indices_from_tree_mask_func(
     tree_mask: torch.Tensor,
     verified_seq_len: torch.Tensor,
@@ -165,24 +309,7 @@ def reconstruct_indices_from_tree_mask_func(
     batch_size: int,
     draft_token_num: int,
 ) -> None:
-    from sglang.srt.platforms import current_platform
-
-    if current_platform.is_out_of_tree():
-        reconstruct = current_platform.get_speculative_tree_reconstruction_fn()
-        if reconstruct is None:
-            raise NotImplementedError("The selected platform has no NGRAM tree operator")
-    elif _is_xpu:
-        reconstruct = reconstruct_indices_from_tree_mask_triton
-    elif is_cuda() or is_hip():
-        from sglang.kernels.ops.speculative.tree import (
-            reconstruct_indices_from_tree_mask as reconstruct,
-        )
-    else:
-        from sgl_kernel.speculative import (
-            reconstruct_indices_from_tree_mask as reconstruct,
-        )
-
-    reconstruct(
+    _RECONSTRUCT_TREE_OP(
         tree_mask,
         verified_seq_len,
         positions,

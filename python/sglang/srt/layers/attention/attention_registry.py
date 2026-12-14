@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 ATTENTION_BACKENDS = {}
+OOT_ATTENTION_BACKENDS = {}
 OOT_LINEAR_ATTENTION_BACKENDS = {}
 HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
 
@@ -52,6 +53,11 @@ def register_attention_backend(name):
         return fn
 
     return decorator
+
+
+def register_oot_attention_backend(backend_name, factory, platform_key):
+    """Register a platform factory for an attention backend name (e.g. 'dsv4')."""
+    OOT_ATTENTION_BACKENDS.setdefault(platform_key, {})[backend_name] = factory
 
 
 def register_oot_linear_attention_backend(backend_class_name, factory, platform_key):
@@ -211,7 +217,14 @@ def create_dsv4_backend(runner):
     from sglang.srt.platforms import current_platform
 
     if current_platform.is_out_of_tree():
-        return current_platform.get_dsv4_attn_backend_cls()(runner)
+        key = current_platform.get_dispatch_key_name()
+        factory = OOT_ATTENTION_BACKENDS.get(key, {}).get("dsv4")
+        if factory is None:
+            raise NotImplementedError(
+                f"Platform {key!r} has no registered OOT 'dsv4' attention backend "
+                "(use register_oot_attention_backend('dsv4', factory, platform_key))."
+            )
+        return factory(runner)
 
     if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
         platform = "HIP" if _is_hip else "NPU"
