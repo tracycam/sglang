@@ -751,11 +751,11 @@ class EngramGather(BaseFusedOp):
         safe = local.masked_fill(~owned, 0)
         if weight.device != safe.device:
             safe_w = safe.to(weight.device)
-            rows = weight[safe_w].to(out.device)
-            scales = scale[safe_w].to(out.device)
+            rows = weight.view(torch.uint8)[safe_w].view(weight.dtype).to(out.device)
+            scales = scale.view(torch.uint8)[safe_w].view(scale.dtype).to(out.device)
         else:
-            rows = weight[safe]
-            scales = scale[safe]
+            rows = weight.view(torch.uint8)[safe].view(weight.dtype)
+            scales = scale.view(torch.uint8)[safe].view(scale.dtype)
         if mxfp4:
             rows = unpack_mxfp4_rows(rows)
         rows = rows.float().unflatten(-1, (-1, block_size))

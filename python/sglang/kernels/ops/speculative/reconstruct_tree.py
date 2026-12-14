@@ -186,7 +186,7 @@ def reconstruct_indices_from_tree_mask_native(
     parent = torch.where(
         has_anc,
         (ancestors_i * node).float().argmax(dim=-1).to(torch.int32),
-        torch.tensor(-1, dtype=torch.int32, device=dev),
+        -1,
     )
 
     anc_t = ancestors.transpose(1, 2)  # [bs, k, k]: [b, tid, r]
