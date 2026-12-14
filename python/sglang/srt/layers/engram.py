@@ -24,6 +24,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
@@ -717,20 +718,110 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+_HUGEPAGE_SIZE = 2 * 1024 * 1024
+
+
+class EngramGather(BaseFusedOp):
+    """Gather FP8/MXFP4 Engram rows with per-block UE8M0 scales into BF16."""
+
+    def forward_native(
+        self,
+        weight: Optional[torch.Tensor],
+        scale: Optional[torch.Tensor],
+        indices: torch.Tensor,
+        out: torch.Tensor,
+        num_rows: int,
+        dim: int,
+        row_lo: int = 0,
+        block_size: int = FP8_BLOCK_SIZE,
+        weight_dev_addr: Optional[int] = None,
+        scale_dev_addr: Optional[int] = None,
+        mxfp4: bool = False,
+    ) -> torch.Tensor:
+        del weight_dev_addr, scale_dev_addr
+        if num_rows == 0 or indices.numel() == 0:
+            out.zero_()
+            return out
+        if weight is None or scale is None:
+            raise RuntimeError(
+                "EngramGather.forward_native requires tensor-backed weight and scale"
+            )
+        local = indices - row_lo
+        owned = (local >= 0) & (local < num_rows)
+        safe = local.masked_fill(~owned, 0)
+        if weight.device != safe.device:
+            safe_w = safe.to(weight.device)
+            rows = weight[safe_w].to(out.device)
+            scales = scale[safe_w].to(out.device)
+        else:
+            rows = weight[safe]
+            scales = scale[safe]
+        if mxfp4:
+            rows = unpack_mxfp4_rows(rows)
+        rows = rows.float().unflatten(-1, (-1, block_size))
+        values = (rows * scales.float().unsqueeze(-1)).flatten(-2)
+        values = values.to(out.dtype).masked_fill(~owned.unsqueeze(-1), 0)
+        out.copy_(values)
+        return out
+
+
+class EngramGate(BaseFusedOp):
+    """Per-(token, hc copy) RMS-normalized signed-sqrt sigmoid gate for Engram."""
+
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        kv: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        eps: float,
+        clamp_value: float,
+        input_ids: Optional[torch.Tensor] = None,
+        image_token_id: Optional[int] = None,
+    ) -> torch.Tensor:
+        if x.shape[0] == 0:
+            return torch.empty_like(x)
+        hc_mult, dim = x.shape[-2:]
+        key, value = kv.split([hc_mult * dim, dim], dim=-1)
+        key = key.float().unflatten(-1, (hc_mult, dim))
+        weight = q_weight.float() * k_weight.float()
+        h = x.float()
+        # Normalized per (token, hc copy) over dim, not jointly over the copies.
+        rstd = torch.rsqrt(h.square().mean(-1) + eps) * torch.rsqrt(
+            key.square().mean(-1) + eps
+        )
+        dot = (h * weight * key).sum(-1) * rstd * dim**-0.5
+        # Signed square root before the sigmoid, matching the training kernel.
+        gate = torch.sigmoid(
+            torch.copysign(dot.abs().clamp_min(clamp_value).sqrt(), dot)
+        )
+        out = (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)
+        if input_ids is not None and image_token_id is not None:
+            out = torch.where((input_ids == image_token_id)[:, None, None], x, out)
+        return out
+
+
+_ENGRAM_GATHER_OP = EngramGather()
+_ENGRAM_GATE_OP = EngramGate()
+
+
 class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
 
-    Lives for the whole process: the mapping, the memfd and the cudaHostRegister
+    Lives for the whole process: the mapping, the memfd and the host-memory
     pin are never released because the table is read by every forward.
     """
 
     def __init__(self, replication: str, nbytes: int, name: str, group):
         self.replication = replication
         self.nbytes = nbytes
+        self.mapped_nbytes = nbytes
         self.group = group
         self.dirty = False
+        self.pmmu_hugepage: Optional[bool] = None
         per_node = replication == EngramReplication.PER_NODE
+        is_oot = current_platform.is_out_of_tree()
         if per_node:
             self.fd = self._open_shared_fd(nbytes, name)
             self.mm = mmap.mmap(
@@ -739,29 +830,76 @@ class _HostTable:
                 flags=mmap.MAP_SHARED,
                 prot=mmap.PROT_READ | mmap.PROT_WRITE,
             )
+            self.mm.madvise(mmap.MADV_HUGEPAGE)
+            self._view = memoryview(self.mm)
+            self._backing = torch.frombuffer(self._view, dtype=torch.uint8)
+            self.bytes = self._backing
         else:
             self.fd = None
-            self.mm = mmap.mmap(
-                -1,
-                nbytes,
-                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
-        # Advisory before the first touch: pages are allocated huge at fault time.
-        self.mm.madvise(mmap.MADV_HUGEPAGE)
-        self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
-        if current_platform.is_out_of_tree():
-            self.device_ptr = current_platform.register_host_memory(self.bytes, nbytes)
-            return
+            if is_oot and nbytes >= _HUGEPAGE_SIZE:
+                # Align both start VA and mapped length to 2 MiB so Linux THP
+                # and the device PMMU map the full table in the 2 MiB hugepage pool.
+                alloc_nbytes = (
+                    (nbytes + _HUGEPAGE_SIZE - 1) // _HUGEPAGE_SIZE
+                ) * _HUGEPAGE_SIZE
+                self.mapped_nbytes = alloc_nbytes
+                self.mm = mmap.mmap(
+                    -1,
+                    alloc_nbytes + _HUGEPAGE_SIZE,
+                    flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                )
+                self.mm.madvise(mmap.MADV_HUGEPAGE)
+                base_addr = ctypes.addressof(ctypes.c_char.from_buffer(self.mm))
+                pad = (-base_addr) & (_HUGEPAGE_SIZE - 1)
+                self._view = memoryview(self.mm)[pad : pad + alloc_nbytes]
+                self._backing = torch.frombuffer(self._view, dtype=torch.uint8)
+                self.bytes = self._backing[:nbytes]
+            else:
+                self.mm = mmap.mmap(
+                    -1,
+                    nbytes,
+                    flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                )
+                # Advisory before the first touch: pages are allocated huge at fault time.
+                self.mm.madvise(mmap.MADV_HUGEPAGE)
+                self._view = memoryview(self.mm)
+                self._backing = torch.frombuffer(self._view, dtype=torch.uint8)
+                self.bytes = self._backing
+
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
-            # make the 512 MiB huge-page faults fall back, so empty them first.
+            # make the huge-page faults fall back, so empty them first.
             _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            np.frombuffer(self._view, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+
+        if is_oot:
+            mapped_kb, huge_kb = _huge_pages_backing(self._backing.data_ptr())
+            if (
+                not per_node
+                and self.mapped_nbytes >= _HUGEPAGE_SIZE
+                and mapped_kb > 0
+                and huge_kb < mapped_kb * 0.98
+            ):
+                # Collapse to 2 MiB THP BEFORE pinning into device PMMU, because
+                # MADV_COLLAPSE cannot migrate pages once IOMMU/PMMU-pinned.
+                drop_checkpoint_page_cache()
+                self._collapse()
+                mapped_kb, huge_kb = _huge_pages_backing(self._backing.data_ptr())
+            self.device_ptr = current_platform.register_host_memory(
+                self._backing, self.mapped_nbytes
+            )
+            self.pmmu_hugepage = current_platform.host_mapping_is_hugepage(
+                self.device_ptr
+            )
+            self._log_hugepage_status(name, mapped_kb, huge_kb, per_node)
+            return
+
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -792,8 +930,8 @@ class _HostTable:
         libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
         for attempt in range(tries):
             rc = libc.madvise(
-                ctypes.c_void_p(self.bytes.data_ptr()),
-                ctypes.c_size_t(self.nbytes),
+                ctypes.c_void_p(self._backing.data_ptr()),
+                ctypes.c_size_t(self.mapped_nbytes),
                 MADV_COLLAPSE,
             )
             if rc == 0:
@@ -806,32 +944,25 @@ class _HostTable:
                 return
             time.sleep(1.0)
 
-    def finish_load(self, label: str):
-        if not self.dirty:
-            return
-        self.dirty = False
-        if current_platform.is_out_of_tree():
-            return
-        per_node = self.replication == EngramReplication.PER_NODE
-        if per_node:
-            self.group.barrier()
-        mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
-        if not per_node and huge_kb < mapped_kb * 0.98:
-            # The loader's own reads refilled the page cache; empty it again so the
-            # collapse can find contiguous memory.
-            drop_checkpoint_page_cache()
-            self._collapse()
-            mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+    def _log_hugepage_status(
+        self, label: str, mapped_kb: int, huge_kb: int, per_node: bool
+    ) -> None:
         pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
+        pmmu_suffix = (
+            f", device_pmmu_hugepage={self.pmmu_hugepage}"
+            if self.pmmu_hugepage is not None
+            else ""
+        )
         msg = (
             f"engram host table {label}: replication={self.replication}, "
-            f"{mapped_kb / 2**10:.0f} MiB resident, {huge_kb / 2**10:.0f} MiB in huge pages "
-            f"({pct:.0f}%)"
+            f"{mapped_kb / 2**10:.0f} MiB resident, {huge_kb / 2**10:.0f} MiB in Linux THP "
+            f"({pct:.0f}%){pmmu_suffix}"
         )
-        if huge_kb == 0:
+        expect_huge = self.mapped_nbytes >= _HUGEPAGE_SIZE
+        if expect_huge and (huge_kb == 0 or self.pmmu_hugepage is False):
             knob = "shmem_enabled" if per_node else "enabled"
             logger.warning(
-                "%s. No huge pages: expect ~10x slower lookups (one TLB miss per row); "
+                "%s. Huge pages not fully active: expect ~10x slower lookups (one TLB miss per row); "
                 "transparent_hugepage/%s is '%s'",
                 msg,
                 knob,
@@ -839,6 +970,27 @@ class _HostTable:
             )
         else:
             logger.info(msg)
+
+    def finish_load(self, label: str):
+        if not self.dirty:
+            return
+        self.dirty = False
+        per_node = self.replication == EngramReplication.PER_NODE
+        if per_node:
+            self.group.barrier()
+        mapped_kb, huge_kb = _huge_pages_backing(self._backing.data_ptr())
+        if current_platform.is_out_of_tree():
+            # Already pinned into Host PMMU in __init__; report observed Linux THP
+            # and device PMMU mapping state without attempting post-pin collapse.
+            self._log_hugepage_status(label, mapped_kb, huge_kb, per_node)
+            return
+        if not per_node and huge_kb < mapped_kb * 0.98:
+            # The loader's own reads refilled the page cache; empty it again so the
+            # collapse can find contiguous memory.
+            drop_checkpoint_page_cache()
+            self._collapse()
+            mapped_kb, huge_kb = _huge_pages_backing(self._backing.data_ptr())
+        self._log_hugepage_status(label, mapped_kb, huge_kb, per_node)
 
 
 class _PeerShards:
@@ -1528,10 +1680,21 @@ class EngramEmbedding(nn.Module):
             return self.new_rows(indices).zero_()
         if current_platform.is_out_of_tree():
             out = self.new_rows(indices)
-            w_ptr, s_ptr = self._host_table_ptrs if self.host_table is not None else (None, None)
-            current_platform.apply_engram_gather(
-                self.weight, self.scale, indices.reshape(-1), out.view(-1, self.dim),
-                self.rows, self.dim, self.row_start, FP8_BLOCK_SIZE, w_ptr, s_ptr,
+            w_ptr, s_ptr = (
+                self._host_table_ptrs if self.host_table is not None else (None, None)
+            )
+            _ENGRAM_GATHER_OP(
+                self.weight,
+                self.scale,
+                indices.reshape(-1),
+                out.view(-1, self.dim),
+                self.rows,
+                self.dim,
+                self.row_start,
+                FP8_BLOCK_SIZE,
+                w_ptr,
+                s_ptr,
+                self.mxfp4,
             )
             return out
         if self.host_table is None and not _cuda_kernels(indices):
@@ -1641,7 +1804,10 @@ class EngramEmbedding(nn.Module):
             # Every rank holds n padded rows, so the counts survive a graph capture.
             full = get_global_dp_buffer_len() == self.tp_size * n
             return [n] * self.tp_size if full else None
-        if torch.cuda.is_current_stream_capturing():
+        if (
+            not current_platform.is_out_of_tree()
+            and torch.cuda.is_current_stream_capturing()
+        ):
             return None
         sizes = get_dp_global_num_tokens()
         if (
@@ -1702,7 +1868,7 @@ def engram_gate(
     followed by the shared value. Adds the gated value to every copy, except in rows
     whose ``input_ids`` entry is ``image_token_id``, which keep ``x``."""
     if current_platform.is_out_of_tree():
-        return current_platform.apply_engram_gate(
+        return _ENGRAM_GATE_OP(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )
     # ``kv`` is the wkv projection of the same tokens, so a shape mismatch is a
@@ -1719,22 +1885,9 @@ def engram_gate(
         return fused_engram_gate(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )
-    hc_mult, dim = x.shape[-2:]
-    key, value = kv.split([hc_mult * dim, dim], dim=-1)
-    key = key.float().unflatten(-1, (hc_mult, dim))
-    weight = q_weight.float() * k_weight.float()
-    h = x.float()
-    # Normalized per (token, hc copy) over dim, not jointly over the copies.
-    rstd = torch.rsqrt(h.square().mean(-1) + eps) * torch.rsqrt(
-        key.square().mean(-1) + eps
+    return _ENGRAM_GATE_OP.forward_native(
+        x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
     )
-    dot = (h * weight * key).sum(-1) * rstd * dim**-0.5
-    # Signed square root before the sigmoid, matching the training kernel.
-    gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(clamp_value).sqrt(), dot))
-    out = (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)
-    if input_ids is not None:
-        out = torch.where((input_ids == image_token_id)[:, None, None], x, out)
-    return out
 
 
 class Engram(nn.Module):
