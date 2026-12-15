@@ -388,7 +388,7 @@ def scatter_compact_to_strided(
         req_id.clamp(max=bs - 1) * stride + within,
         torch.full_like(within, sink),
     )
-    strided.index_copy_(0, strided_pos, compact)
+    strided[strided_pos] = compact
     return strided[: bs * stride]
 
 

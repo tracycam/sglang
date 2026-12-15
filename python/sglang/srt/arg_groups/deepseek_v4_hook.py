@@ -434,6 +434,11 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
+    from sglang.srt.platforms import current_platform
+
+    supports_bounded_replay = bool(
+        current_platform.capabilities.decoder_swa_bounded_replay
+    )
     incompatible = (
         (
             "prefill CP with the prefill CUDA graph",
@@ -452,7 +457,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
                 and (
-                    (get_platform().is_hip and cfg.moe_a2a_backend == "none")
+                    (
+                        (get_platform().is_hip or supports_bounded_replay)
+                        and cfg.moe_a2a_backend == "none"
+                    )
                     or (
                         get_platform().is_cuda
                         and cfg.moe_a2a_backend in ("none", "megamoe")
@@ -474,7 +482,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         return
 
     enabled = (
-        (get_platform().is_cuda or get_platform().is_hip)
+        (get_platform().is_cuda or get_platform().is_hip or supports_bounded_replay)
         # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
         and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
         and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)

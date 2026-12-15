@@ -1593,6 +1593,8 @@ class EngramEmbedding(nn.Module):
         if self._shared:
             if indices.shape[0] == 0:
                 return self.new_rows(indices)
+            if current_platform.is_out_of_tree():
+                return self._owned_rows(indices)
             out = self.new_rows(indices)
             engram_gather(
                 *self._table_ptrs(),
@@ -1853,6 +1855,141 @@ class EngramEmbedding(nn.Module):
             dp_scatter(local, self._reduce_owned_rows(values), forward_batch)
         return local.view(*indices.shape, self.dim)
 
+    def start_async_lookup(
+        self,
+        indices: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+        *,
+        cp_all_tokens: bool = False,
+    ) -> Optional[PendingEngramLookup]:
+        """Launch local table gather + async collective ahead of the Engram layer.
+
+        Returns a `PendingEngramLookup` handle when the active device communicator
+        supports non-blocking hardware Fork-Join collectives (`supports_async_fork_join`),
+        or `None` to keep the default synchronous lookup path.
+        """
+        if (
+            self.tp_size <= 1
+            or self._shared
+            or self.peer is not None
+            or self.staged_by_scheduler
+            or cp_all_tokens
+            or (forward_batch is not None and forward_batch.engram_staged_rows is not None)
+        ):
+            return None
+        parallel = get_parallel()
+        tp_group = parallel.tp_group
+        comm = getattr(tp_group, "device_communicator", None)
+        if (
+            comm is None
+            or getattr(comm, "disabled", True)
+            or not getattr(comm, "supports_async_fork_join", False)
+        ):
+            return None
+
+        if parallel.attn_dp_size == 1:
+            if indices.shape[0] == 0:
+                return None
+            owned = self._owned_rows(indices)
+            work = comm.all_reduce_async(owned)
+            return PendingEngramLookup(
+                buffer=owned, work=work, out_shape=owned.shape
+            )
+
+        if forward_batch is None:
+            return None
+        exchanges = (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL)
+        sizes = (
+            self._dp_sizes(indices, forward_batch)
+            if self.lookup in exchanges
+            else None
+        )
+        if sizes is not None:
+            if self.lookup != EngramLookup.REDUCE_SCATTER or sum(sizes) == 0:
+                return None
+            ids = indices.new_empty((sum(sizes), *indices.shape[1:]))
+            tp_group.all_gatherv(indices.contiguous(), sizes=sizes, output=ids)
+            values = self._owned_rows(ids).view(ids.shape[0], -1)
+            local = values.new_empty((indices.shape[0], values.shape[1]))
+            rs_sizes = sizes if len(set(sizes)) > 1 else None
+            work = comm.reduce_scatter_async(local, values, sizes=rs_sizes)
+            return PendingEngramLookup(
+                buffer=local,
+                work=work,
+                out_shape=(*indices.shape, self.dim),
+                keepalive=values,
+            )
+
+        rows = get_global_dp_buffer_len()
+        if rows == 0:
+            return None
+        ids_global = torch.empty(
+            (rows, *indices.shape[1:]), dtype=indices.dtype, device=indices.device
+        )
+        dp_gather_replicate(ids_global, indices.clone(), forward_batch)
+        values = self._owned_rows(ids_global).view(rows, -1)
+        padding = forward_batch.dp_padding_mode
+        if (
+            padding is not None
+            and padding.is_max_len()
+            and self.tp_size == parallel.attn_dp_size
+            and rows == self.tp_size * indices.shape[0]
+        ) or is_dp_gatherv_active():
+            local = values.new_empty((indices.shape[0], values.shape[1]))
+            rs_sizes = (
+                list(forward_batch.global_num_tokens_cpu)
+                if is_dp_gatherv_active() and forward_batch.global_num_tokens_cpu is not None
+                else None
+            )
+            work = comm.reduce_scatter_async(local, values, sizes=rs_sizes)
+            return PendingEngramLookup(
+                buffer=local,
+                work=work,
+                out_shape=(*indices.shape, self.dim),
+                keepalive=values,
+            )
+        work = comm.all_reduce_async(values)
+        return PendingEngramLookup(
+            buffer=values,
+            work=work,
+            out_shape=(*indices.shape, self.dim),
+            scatter_batch=forward_batch,
+            local_rows=int(indices.shape[0]),
+        )
+
+
+class PendingEngramLookup:
+    """In-flight async Engram collective overlapped with the preceding layer."""
+
+    __slots__ = ("_buffer", "_work", "_out_shape", "_keepalive", "_scatter_batch", "_local_rows")
+
+    def __init__(
+        self,
+        *,
+        buffer: torch.Tensor,
+        work,
+        out_shape: tuple[int, ...],
+        keepalive: Optional[torch.Tensor] = None,
+        scatter_batch: Optional[ForwardBatch] = None,
+        local_rows: int = 0,
+    ) -> None:
+        self._buffer = buffer
+        self._work = work
+        self._out_shape = tuple(out_shape)
+        self._keepalive = keepalive
+        self._scatter_batch = scatter_batch
+        self._local_rows = local_rows
+
+    def wait(self) -> torch.Tensor:
+        self._work.wait()
+        buf = self._buffer
+        if self._scatter_batch is not None:
+            local = buf.new_empty((self._local_rows, buf.shape[1]))
+            dp_scatter(local, buf, self._scatter_batch)
+            buf = local
+        self._keepalive = None
+        return buf.view(self._out_shape)
+
 
 def engram_gate(
     x: torch.Tensor,
@@ -1933,12 +2070,15 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        prefetched_emb: Optional[PendingEngramLookup] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
+        if prefetched_emb is not None:
+            emb = prefetched_emb.wait()
+        elif (
             self.embed.staged_by_scheduler
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()

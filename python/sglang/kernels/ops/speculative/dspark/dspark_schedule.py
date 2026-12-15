@@ -101,7 +101,7 @@ def schedule_verify_lens_topk_from_survival(
             )
             valid = candidate_window >= cfg.survival_eps
 
-            flat_prob = candidate_window.reshape(-1).to(torch.float64)
+            flat_prob = candidate_window.reshape(-1).to(torch.float32)
             flat_request = request_index.reshape(-1)
             flat_position = position_index.reshape(-1)
             flat_valid = valid.reshape(-1)
@@ -116,8 +116,13 @@ def schedule_verify_lens_topk_from_survival(
             take = min(int(budget), num_candidates)
             chosen = order[:take]
             chosen_requests = flat_request[chosen]
-            chosen_valid = flat_valid[chosen].to(torch.int64)
-            selected_extra.scatter_add_(0, chosen_requests, chosen_valid)
+            chosen_valid = flat_valid[chosen]
+            sentinel = torch.full_like(chosen_requests, num_requests)
+            valid_reqs = torch.where(chosen_valid, chosen_requests, sentinel)
+            sorted_reqs = torch.sort(valid_reqs).values
+            bins = torch.arange(num_requests + 1, dtype=torch.int64, device=device)
+            edges = torch.searchsorted(sorted_reqs, bins, right=False)
+            selected_extra = edges[1:] - edges[:-1]
 
     min_len = torch.full(
         (num_requests,), cfg.min_verify_len, dtype=torch.int64, device=device

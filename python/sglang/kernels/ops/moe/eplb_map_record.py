@@ -82,6 +82,45 @@ def _launch_map_record_hist(
     )
 
 
+def _map_record_hist_torch(
+    topk_ids: torch.Tensor,
+    load_buffer: torch.Tensor,
+    *,
+    dispatch: Optional[torch.Tensor] = None,
+    write_output: bool = False,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Pure-PyTorch zero-sync fallback for non-CUDA / OOT platforms."""
+    num_physical = int(load_buffer.numel())
+    ids_i64 = topk_ids.to(torch.int64)
+    if dispatch is not None:
+        num_logical = int(dispatch.numel())
+        valid_logical = (ids_i64 >= 0) & (ids_i64 < num_logical)
+        safe_logical = ids_i64.masked_fill(~valid_logical, 0)
+        mapped = dispatch[safe_logical].to(torch.int64)
+        physical_ids = torch.where(valid_logical, mapped, ids_i64)
+    else:
+        valid_logical = (ids_i64 >= 0) & (ids_i64 < num_physical)
+        physical_ids = ids_i64
+
+    in_range = valid_logical & (physical_ids >= 0) & (physical_ids < num_physical)
+    if num_token_non_padded is not None and ids_i64.ndim >= 2:
+        rows = torch.arange(ids_i64.shape[0], device=ids_i64.device, dtype=torch.int64)
+        valid_rows = rows < num_token_non_padded.to(torch.int64)
+        in_range = in_range & valid_rows.unsqueeze(-1)
+
+    flat_valid = in_range.reshape(-1)
+    if flat_valid.numel() == 0:
+        return physical_ids.to(topk_ids.dtype) if write_output else None
+    sentinel = torch.full_like(flat_valid, num_physical, dtype=torch.int64)
+    flat_ids = torch.where(flat_valid, physical_ids.reshape(-1), sentinel)
+    sorted_ids = torch.sort(flat_ids).values
+    bins = torch.arange(num_physical + 1, device=flat_ids.device, dtype=torch.int64)
+    edges = torch.searchsorted(sorted_ids, bins, right=False)
+    load_buffer.add_((edges[1:] - edges[:-1]).to(load_buffer.dtype))
+    return physical_ids.to(topk_ids.dtype) if write_output else None
+
+
 def eplb_map_and_record(
     topk_ids: torch.Tensor,
     dispatch: Optional[torch.Tensor],
@@ -89,6 +128,16 @@ def eplb_map_and_record(
     num_token_non_padded: Optional[torch.Tensor],
 ) -> torch.Tensor:
     topk_ids = topk_ids.contiguous()
+    if not topk_ids.is_cuda:
+        out = _map_record_hist_torch(
+            topk_ids,
+            load_buffer,
+            dispatch=dispatch,
+            write_output=True,
+            num_token_non_padded=num_token_non_padded,
+        )
+        assert out is not None
+        return out
     output = torch.empty_like(topk_ids)
     _launch_map_record_hist(
         topk_ids,
@@ -101,7 +150,11 @@ def eplb_map_and_record(
 
 
 def record_physical_counts(topk_ids: torch.Tensor, load_buffer: torch.Tensor) -> None:
-    _launch_map_record_hist(topk_ids.contiguous(), load_buffer)
+    topk_ids = topk_ids.contiguous()
+    if not topk_ids.is_cuda:
+        _map_record_hist_torch(topk_ids, load_buffer, write_output=False)
+        return
+    _launch_map_record_hist(topk_ids, load_buffer)
 
 
 __all__ = ["eplb_map_and_record", "record_physical_counts"]

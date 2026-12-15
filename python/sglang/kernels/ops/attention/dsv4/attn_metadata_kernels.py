@@ -99,21 +99,22 @@ def expand_prefill_causally(
         # Without host lists, start from the device lengths like the Triton kernel.
         extend_start_loc = torch.cumsum(extend_seq_lens, dim=0) - extend_seq_lens
     if extend_start_loc is not None:
-        repeats = extend_seq_lens.to(torch.int64)
-        req_pool_indices_repeated = torch.repeat_interleave(
-            req_pool_indices, repeats, output_size=num_tokens
-        )
+        bs = int(req_pool_indices.shape[0])
+        starts_i64 = extend_start_loc.to(torch.int64)
+        lens_i64 = extend_seq_lens.to(torch.int64)
+        cum_ends = starts_i64 + lens_i64
+        pos = torch.arange(num_tokens, dtype=torch.int64, device=device)
+        req_idx = torch.searchsorted(cum_ends, pos, right=True)
+        valid = req_idx < bs
+        safe_req = req_idx.clamp(max=max(bs - 1, 0))
+        req_pool_indices_repeated = req_pool_indices[safe_req]
         start_positions = seq_lens.to(torch.int32) - extend_seq_lens.to(torch.int32) + 1
-        start_positions_repeated = torch.repeat_interleave(
-            start_positions, repeats, output_size=num_tokens
+        token_offsets = pos.to(torch.int32) - extend_start_loc.to(torch.int32)[safe_req]
+        seq_lens_casual = torch.where(
+            valid,
+            start_positions[safe_req] + token_offsets,
+            torch.ones(num_tokens, **cuda_int32_kwargs),
         )
-        start_locs_repeated = torch.repeat_interleave(
-            extend_start_loc.to(torch.int32), repeats, output_size=num_tokens
-        )
-        token_offsets = (
-            torch.arange(num_tokens, **cuda_int32_kwargs) - start_locs_repeated
-        )
-        seq_lens_casual = start_positions_repeated + token_offsets
 
         if padded_num_tokens is not None and padded_num_tokens > num_tokens:
             pad_size = padded_num_tokens - num_tokens

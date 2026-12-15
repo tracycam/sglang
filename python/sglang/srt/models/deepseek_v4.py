@@ -4276,6 +4276,13 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
+        pending_engram_layer: Optional[int] = None
+        pending_engram_lookup = None
+        can_prefetch_engram = (
+            hash_ids is not None
+            and not cp_extend
+            and not is_in_breakable_cuda_graph()
+        )
         for i in range(self.start_layer, self.end_layer):
             if _is_cuda:
                 layer = self.layers[i]
@@ -4404,6 +4411,11 @@ class DeepseekV4Model(nn.Module):
                     )
             engram = self.layers[i].engram
             if engram is not None:
+                prefetched = (
+                    pending_engram_lookup if pending_engram_layer == i else None
+                )
+                pending_engram_layer = None
+                pending_engram_lookup = None
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 hidden_states = engram(
@@ -4412,10 +4424,29 @@ class DeepseekV4Model(nn.Module):
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
+                    prefetched_emb=prefetched,
                 )
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
+            if (
+                can_prefetch_engram
+                and pending_engram_lookup is None
+                and (i + 1) < self.end_layer
+                and not (
+                    (tail is not None or use_tail_graph)
+                    and (i + 1) == self.late_layer_start
+                )
+            ):
+                next_engram = self.layers[i + 1].engram
+                if next_engram is not None:
+                    pending_engram_lookup = next_engram.embed.start_async_lookup(
+                        hash_ids[:, next_engram.layer_hash_index],
+                        forward_batch,
+                        cp_all_tokens=cp_extend,
+                    )
+                    if pending_engram_lookup is not None:
+                        pending_engram_layer = i + 1
             if capture_dspark and i in self.dspark_layers_to_capture:
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 

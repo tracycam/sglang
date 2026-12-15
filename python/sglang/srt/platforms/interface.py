@@ -69,6 +69,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``mamba_conv_window_dedup``: the platform's Mamba conv-state kernels accept
     overlapping ``as_strided`` sliding-window views during speculative verify.
     Read for out-of-tree platforms; False keeps dense independent windows.
+    ``decoder_swa_bounded_replay``: the platform's compressed-KV attention
+    backend supports decoder SWA bounded replay prefill compaction.
     """
 
     supports_triton: bool = False
@@ -77,6 +79,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     mamba_conv_window_dedup: bool = False
+    decoder_swa_bounded_replay: bool = False
 
 
 class SRTPlatform(DeviceMixin):
