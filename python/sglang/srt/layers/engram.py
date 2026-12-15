@@ -1879,12 +1879,9 @@ class EngramEmbedding(nn.Module):
             return None
         parallel = get_parallel()
         tp_group = parallel.tp_group
-        comm = getattr(tp_group, "device_communicator", None)
-        if (
-            comm is None
-            or getattr(comm, "disabled", True)
-            or not getattr(comm, "supports_async_fork_join", False)
-        ):
+        get_comm = getattr(tp_group, "get_available_device_comm", None)
+        comm = get_comm() if callable(get_comm) else None
+        if comm is None or not getattr(comm, "supports_async_fork_join", False):
             return None
 
         if parallel.attn_dp_size == 1:
