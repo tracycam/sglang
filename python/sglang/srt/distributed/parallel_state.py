@@ -633,16 +633,28 @@ class GroupCoordinator:
             return None
         return comm
 
-    def get_available_pynccl_comm(self) -> Optional[Any]:
-        """Return the PyNccl or platform-native device communicator when initialized."""
-        return self.get_available_device_comm()
-
-    def require_pynccl_comm(self, operation: str) -> Any:
+    def require_device_comm(self, operation: str) -> Any:
         """Return an available device communicator or fail with context."""
         comm = self.get_available_device_comm()
         if comm is None:
             raise RuntimeError(
                 f"{operation} requires an available device communicator (PyNccl or platform OOT)."
+            )
+        return comm
+
+    def get_available_pynccl_comm(self) -> Optional[Any]:
+        """Return the PyNccl communicator when initialized and available (never non-NCCL OOT)."""
+        comm = self.pynccl_comm
+        if comm is None or not getattr(comm, "available", False):
+            return None
+        return comm
+
+    def require_pynccl_comm(self, operation: str) -> Any:
+        """Return an available PyNccl communicator or fail with context."""
+        comm = self.get_available_pynccl_comm()
+        if comm is None:
+            raise RuntimeError(
+                f"{operation} requires an available PyNccl communicator."
             )
         return comm
 
@@ -693,7 +705,7 @@ class GroupCoordinator:
             # In summary: We select the appropriate allreduce method for
             #  each mode based on the algorithm order in the table and
             #  their usage conditions.
-            pynccl_comm = self.get_available_pynccl_comm()
+            pynccl_comm = self.get_available_device_comm()
             maybe_pynccl_context: Any
             if pynccl_comm is None:
                 maybe_pynccl_context = nullcontext()
@@ -752,7 +764,7 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         if torch.compiler.is_compiling():
             if self._can_use_flashinfer_allreduce(input_):
                 return flashinfer_allreduce(input_, group_name=self.unique_name)
@@ -1028,7 +1040,7 @@ class GroupCoordinator:
             return "torch_symm_mem"
         if (
             is_in_tc_piecewise_cuda_graph()
-            and self.get_available_pynccl_comm() is not None
+            and self.get_available_device_comm() is not None
         ):
             # For piecewise cuda graph, we use pynccl outplace allreduce
             return "pynccl"
@@ -1060,7 +1072,7 @@ class GroupCoordinator:
     def _all_reduce_out_place(
         self, input_: torch.Tensor, outplace_all_reduce_method: str
     ) -> torch.Tensor:
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         if outplace_all_reduce_method == "auto":
             outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
                 input_
@@ -1105,7 +1117,7 @@ class GroupCoordinator:
         return out
 
     def _all_reduce_in_place(self, input_: torch.Tensor) -> None:
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         torch_symm_mem_comm = self.torch_symm_mem_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.all_reduce(input_)
@@ -1160,7 +1172,7 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
         ):
@@ -1250,7 +1262,7 @@ class GroupCoordinator:
 
     def _all_to_all_single(self, output: torch.Tensor, input: torch.Tensor) -> None:
         # pynccl path keeps the a2a exchange CUDA-graph-capturable (DCP a2a backend).
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.all_to_all_single(output, input)
         else:
@@ -1310,7 +1322,7 @@ class GroupCoordinator:
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             return self._deterministic_reduce_scatterv(input_, output, sizes)
 
-        pynccl_comm = self.require_pynccl_comm("reduce_scatterv")
+        pynccl_comm = self.require_device_comm("reduce_scatterv")
         with pynccl_comm.change_state(enable=True):
             if sizes is not None:
                 assert len(sizes) == world_size
@@ -1375,7 +1387,7 @@ class GroupCoordinator:
             pymscclpp_comm.all_gather(output, input)
             return
 
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
         ):
@@ -1500,7 +1512,7 @@ class GroupCoordinator:
             extra output allocation + caller-side copy.
         """
         world_size = self.world_size
-        pynccl_comm = self.require_pynccl_comm("all_gatherv")
+        pynccl_comm = self.require_device_comm("all_gatherv")
 
         with pynccl_comm.change_state(enable=True):
 
@@ -1599,7 +1611,7 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
 
-        pynccl_comm = self.get_available_pynccl_comm()
+        pynccl_comm = self.get_available_device_comm()
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.broadcast(input_, src=src)
         else:
