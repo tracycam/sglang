@@ -470,12 +470,20 @@ class GroupCoordinator:
                 qr_rocm_arch_available,
             )
 
-        self.pynccl_comm: Optional[PyNcclCommunicator] = None
+        self.pynccl_comm: Optional[Any] = None
         if use_pynccl and self.world_size > 1:
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group,
                 device=self.device,
                 is_symmetric_memory_enabled=self.is_symmetric_memory_enabled(),
+            )
+
+        self.device_comm: Optional[Any] = None
+        if self.pynccl_comm is None and self.world_size > 1:
+            self.device_comm = platforms.current_platform.create_device_communicator(
+                group=self.device_group,
+                device=self.device,
+                group_name=group_name,
             )
 
         self.pymscclpp_comm: Optional[PyMscclppCommunicator] = None
@@ -618,21 +626,25 @@ class GroupCoordinator:
         world_size = self.world_size
         return self.ranks[(rank_in_group - 1) % world_size]
 
-    def get_available_pynccl_comm(self) -> Optional[Any]:
-        """Return the PyNccl communicator only when it initialized successfully."""
-        pynccl_comm = self.pynccl_comm
-        if pynccl_comm is None or not pynccl_comm.available:
+    def get_available_device_comm(self) -> Optional[Any]:
+        """Return the active platform-native device communicator (PyNccl or OOT)."""
+        comm = self.pynccl_comm if self.pynccl_comm is not None else self.device_comm
+        if comm is None or not getattr(comm, "available", False):
             return None
-        return pynccl_comm
+        return comm
+
+    def get_available_pynccl_comm(self) -> Optional[Any]:
+        """Return the PyNccl or platform-native device communicator when initialized."""
+        return self.get_available_device_comm()
 
     def require_pynccl_comm(self, operation: str) -> Any:
-        """Return an available PyNccl communicator or fail with context."""
-        pynccl_comm = self.get_available_pynccl_comm()
-        if pynccl_comm is None:
+        """Return an available device communicator or fail with context."""
+        comm = self.get_available_device_comm()
+        if comm is None:
             raise RuntimeError(
-                f"{operation} requires an available PyNccl communicator."
+                f"{operation} requires an available device communicator (PyNccl or platform OOT)."
             )
-        return pynccl_comm
+        return comm
 
     @contextmanager
     def graph_capture(
@@ -1298,30 +1310,6 @@ class GroupCoordinator:
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             return self._deterministic_reduce_scatterv(input_, output, sizes)
 
-        pynccl_comm = self.get_available_pynccl_comm()
-        if pynccl_comm is None:
-            if sizes is not None:
-                assert len(sizes) == world_size
-                assert input_.shape[0] == sum(sizes)
-                uniform = all(s == sizes[0] for s in sizes)
-                chunk_size = sizes[self.rank_in_group]
-            else:
-                assert input_.shape[0] % world_size == 0
-                uniform = True
-                chunk_size = input_.shape[0] // world_size
-            if not uniform:
-                return self._deterministic_reduce_scatterv(input_, output, sizes)
-            output_shape = (chunk_size,) + input_.shape[1:]
-            if output is None:
-                output = torch.empty(
-                    output_shape, dtype=input_.dtype, device=input_.device
-                )
-            else:
-                assert output.shape == output_shape
-            if chunk_size > 0:
-                self.reduce_scatter_tensor(output, input_.contiguous())
-            return output
-
         pynccl_comm = self.require_pynccl_comm("reduce_scatterv")
         with pynccl_comm.change_state(enable=True):
             if sizes is not None:
@@ -1512,63 +1500,6 @@ class GroupCoordinator:
             extra output allocation + caller-side copy.
         """
         world_size = self.world_size
-        pynccl_comm = self.get_available_pynccl_comm()
-        if pynccl_comm is None:
-            single_input = isinstance(input_, torch.Tensor)
-            inputs = [input_] if single_input else list(input_)
-            if not single_input and output is not None:
-                raise ValueError("all_gatherv `output` requires a single-tensor input")
-            output_list = []
-            for inp in inputs:
-                if sizes is not None:
-                    assert len(sizes) == world_size
-                    assert inp.shape[0] == sizes[self.rank_in_group]
-                    total_rows = sum(sizes)
-                    uniform = all(s == sizes[0] for s in sizes)
-                    output_size = (total_rows,) + inp.shape[1:]
-                else:
-                    total_rows = inp.shape[0] * world_size
-                    uniform = True
-                    output_size = (total_rows,) + inp.shape[1:]
-                if output is not None:
-                    assert tuple(output.shape) == tuple(output_size), (
-                        f"all_gatherv output buffer shape {tuple(output.shape)} "
-                        f"!= expected {tuple(output_size)}"
-                    )
-                    out_tensor = output
-                else:
-                    out_tensor = torch.empty(
-                        output_size, dtype=inp.dtype, device=inp.device
-                    )
-                if total_rows > 0:
-                    if uniform:
-                        self.all_gather_into_tensor(out_tensor, inp.contiguous())
-                    else:
-                        max_sz = max(sizes)
-                        padded_in = torch.empty(
-                            (max_sz,) + inp.shape[1:],
-                            dtype=inp.dtype,
-                            device=inp.device,
-                        )
-                        if inp.shape[0] > 0:
-                            padded_in[: inp.shape[0]].copy_(inp)
-                        padded_out = torch.empty(
-                            (max_sz * world_size,) + inp.shape[1:],
-                            dtype=inp.dtype,
-                            device=inp.device,
-                        )
-                        self.all_gather_into_tensor(padded_out, padded_in)
-                        dst_off = 0
-                        for r, sz in enumerate(sizes):
-                            if sz > 0:
-                                src_off = r * max_sz
-                                out_tensor[dst_off : dst_off + sz].copy_(
-                                    padded_out[src_off : src_off + sz]
-                                )
-                                dst_off += sz
-                output_list.append(out_tensor)
-            return output_list
-
         pynccl_comm = self.require_pynccl_comm("all_gatherv")
 
         with pynccl_comm.change_state(enable=True):

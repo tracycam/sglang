@@ -340,6 +340,23 @@ class SRTPlatform(DeviceMixin):
 
         return torch.device("cpu")
 
+    def create_device_communicator(
+        self,
+        group: Any,
+        device: torch.device,
+        *,
+        group_name: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Return a platform-native device communicator (peer to ``PyNcclCommunicator``)
+        for ``GroupCoordinator``, or ``None`` if the platform does not provide one.
+
+        The returned communicator should expose ``available``, ``disabled``,
+        ``change_state(enable=...)``, ``group_start()``, ``group_end()``,
+        ``all_reduce``, ``outplace_all_reduce``, ``all_gather``,
+        ``reduce_scatter``, ``all_to_all_single``, and ``broadcast``.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------
