@@ -12,6 +12,7 @@ from huggingface_hub import snapshot_download
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.speculative.cache_locs import (
     fill_front_out_cache_loc_func,
     generate_draft_decode_window_kv_indices,
@@ -1012,6 +1013,58 @@ def spec_stage_span(name: str):
     return profile_range(name)
 
 
+class MoveAcceptTokensToTargetKVCache(BaseFusedOp):
+    """Multi-platform relocation of accepted draft tokens into the target KV cache."""
+
+    def forward_native(
+        self,
+        batch: ScheduleBatch,
+        accept_index: torch.Tensor,
+        num_correct_drafts: torch.Tensor,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+    ) -> None:
+        bs = len(batch.seq_lens)
+        device = batch.seq_lens.device
+        # accept_index element count, NOT bs * num_draft_tokens: for topk > 1 the
+        # tree exceeds the accepted chain, over-reading accept_index (illegal memory).
+        size = bs * accept_index.shape[1]
+
+        # fill_accept_out_cache_loc reads out_cache_loc[accept_index]; -1 sentinel ok.
+        maybe_detect_oob(
+            accept_index,
+            -1,
+            batch.out_cache_loc.size(0),
+            "spec v2 move_accept_tokens accept_index",
+        )
+
+        tgt_cache_loc = torch.zeros(
+            size,
+            dtype=torch.int64,
+            device=device,
+        )
+        accept_out_cache_loc = torch.zeros(size, dtype=torch.int64, device=device)
+        # The targets lead each request's verify window. Read them from that window,
+        # not req_to_token: after verify's read-done the scheduler may hand a finished
+        # request's row to a new request.
+        fill_front_out_cache_loc_func(
+            num_correct_drafts + 1,
+            batch.out_cache_loc,
+            tgt_cache_loc,
+        )
+        fill_accept_out_cache_loc_func(
+            accept_index,
+            batch.out_cache_loc,
+            accept_out_cache_loc,
+            size,
+        )
+        token_to_kv_pool_allocator.get_kvcache().move_kv_cache(
+            tgt_cache_loc, accept_out_cache_loc
+        )
+
+
+_MOVE_ACCEPT_TOKENS_TO_TARGET_KVCACHE = MoveAcceptTokensToTargetKVCache()
+
+
 def move_accept_tokens_to_target_kvcache(
     batch: ScheduleBatch,
     accept_index: torch.Tensor,
@@ -1027,42 +1080,11 @@ def move_accept_tokens_to_target_kvcache(
         num_correct_drafts: Per-req count of correct drafts (excludes bonus);
             seq_lens is advanced by ``num_correct_drafts + 1`` to cover the bonus slot.
     """
-    bs = len(batch.seq_lens)
-    device = batch.seq_lens.device
-    # accept_index element count, NOT bs * num_draft_tokens: for topk > 1 the
-    # tree exceeds the accepted chain, over-reading accept_index (illegal memory).
-    size = bs * accept_index.shape[1]
-
-    # fill_accept_out_cache_loc reads out_cache_loc[accept_index]; -1 sentinel ok.
-    maybe_detect_oob(
+    _MOVE_ACCEPT_TOKENS_TO_TARGET_KVCACHE(
+        batch,
         accept_index,
-        -1,
-        batch.out_cache_loc.size(0),
-        "spec v2 move_accept_tokens accept_index",
-    )
-
-    tgt_cache_loc = torch.zeros(
-        size,
-        dtype=torch.int64,
-        device=device,
-    )
-    accept_out_cache_loc = torch.zeros(size, dtype=torch.int64, device=device)
-    # The targets lead each request's verify window. Read them from that window,
-    # not req_to_token: after verify's read-done the scheduler may hand a finished
-    # request's row to a new request.
-    fill_front_out_cache_loc_func(
-        num_correct_drafts + 1,
-        batch.out_cache_loc,
-        tgt_cache_loc,
-    )
-    fill_accept_out_cache_loc_func(
-        accept_index,
-        batch.out_cache_loc,
-        accept_out_cache_loc,
-        size,
-    )
-    token_to_kv_pool_allocator.get_kvcache().move_kv_cache(
-        tgt_cache_loc, accept_out_cache_loc
+        num_correct_drafts,
+        token_to_kv_pool_allocator,
     )
 
 

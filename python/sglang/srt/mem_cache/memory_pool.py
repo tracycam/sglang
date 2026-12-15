@@ -961,6 +961,10 @@ class MambaPool:
                 # so the dense fallback reads correctly through the same code path.
                 dedup_conv_window = (
                     not cache_params.shape.disable_conv_window_dedup
+                    and (
+                        not current_platform.is_out_of_tree()
+                        or current_platform.capabilities.mamba_conv_window_dedup
+                    )
                     and conv_window_dedup_enabled(
                         _is_npu, _is_cpu, speculative_eagle_topk, cache_params.is_kda
                     )

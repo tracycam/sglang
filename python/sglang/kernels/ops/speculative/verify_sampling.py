@@ -3,7 +3,27 @@
 A name is ``None`` where the platform has no kernel for it.
 """
 
+from sglang.kernels.fused_op import BaseFusedOp
+from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.interface import reject_out_of_tree_path
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_musa, is_npu
+
+
+class TreeSpeculativeSamplingTargetOnly(BaseFusedOp):
+    """Multi-platform target-only tree speculative sampling operator."""
+
+    def forward_native(self, *args, **kwargs):
+        reject_out_of_tree_path(
+            current_platform, subsystem="EAGLE target-only speculative sampling"
+        )
+
+
+_TREE_SPECULATIVE_SAMPLING_TARGET_ONLY = TreeSpeculativeSamplingTargetOnly()
+
+
+def _tree_speculative_sampling_target_only_oot(*args, **kwargs):
+    return _TREE_SPECULATIVE_SAMPLING_TARGET_ONLY(*args, **kwargs)
+
 
 if is_npu():
     try:
@@ -37,7 +57,15 @@ else:
             from sgl_kernel import tree_speculative_sampling_target_only
         except Exception:
             tree_speculative_sampling_target_only = None
+    elif current_platform.is_out_of_tree():
+        tree_speculative_sampling_target_only = (
+            _tree_speculative_sampling_target_only_oot
+        )
     else:
         tree_speculative_sampling_target_only = None
 
-__all__ = ["chain_speculative_sampling_triton", "tree_speculative_sampling_target_only"]
+__all__ = [
+    "TreeSpeculativeSamplingTargetOnly",
+    "chain_speculative_sampling_triton",
+    "tree_speculative_sampling_target_only",
+]

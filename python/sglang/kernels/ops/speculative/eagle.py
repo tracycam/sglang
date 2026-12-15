@@ -2,6 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.utils import is_cpu, next_power_of_2
 
 _is_cpu = is_cpu()
@@ -29,6 +30,73 @@ def fill_bonus_tokens(
     tl.store(bonus_tokens_ptr + pid, bonus_token)
 
 
+class FillBonusTokens(BaseFusedOp):
+    """Extract each request's last accepted (bonus) token without host sync."""
+
+    def forward_native(
+        self,
+        accept_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        accept_stride: int,
+        batch_size: int,
+    ) -> None:
+        if batch_size <= 0:
+            return
+        dev = accept_tokens.device
+        base = torch.arange(batch_size, dtype=torch.int64, device=dev) * int(
+            accept_stride
+        )
+        idx = base + (accept_lens[:batch_size].to(torch.int64) - 1).clamp(min=0)
+        vals = accept_tokens.reshape(-1).index_select(0, idx).to(bonus_tokens.dtype)
+        bonus_tokens[:batch_size].copy_(vals)
+
+    def forward_cpu(
+        self,
+        accept_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        accept_stride: int,
+        batch_size: int,
+    ) -> None:
+        if _is_cpu:
+            fill_bonus_tokens_cpu(
+                accept_tokens,
+                accept_lens,
+                bonus_tokens,
+                accept_stride,
+            )
+            return
+        self.forward_native(
+            accept_tokens, accept_lens, bonus_tokens, accept_stride, batch_size
+        )
+
+    def forward_triton(
+        self,
+        accept_tokens: torch.Tensor,
+        accept_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        accept_stride: int,
+        batch_size: int,
+    ) -> None:
+        fill_bonus_tokens[(batch_size,)](
+            accept_tokens,
+            accept_lens,
+            bonus_tokens,
+            accept_stride,
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FILL_BONUS_TOKENS = FillBonusTokens()
+
+
 def fill_bonus_tokens_func(
     accept_tokens: torch.Tensor,
     accept_lens: torch.Tensor,
@@ -36,19 +104,13 @@ def fill_bonus_tokens_func(
     accept_stride: int,
     batch_size: int,
 ):
-    if _is_cpu:
-        fill_bonus_tokens_cpu(
-            accept_tokens,
-            accept_lens,
-            bonus_tokens,
-            accept_stride,
+    if accept_tokens.device.type == "cpu" and not _is_cpu:
+        _FILL_BONUS_TOKENS.forward_native(
+            accept_tokens, accept_lens, bonus_tokens, accept_stride, batch_size
         )
         return
-    fill_bonus_tokens[(batch_size,)](
-        accept_tokens,
-        accept_lens,
-        bonus_tokens,
-        accept_stride,
+    _FILL_BONUS_TOKENS(
+        accept_tokens, accept_lens, bonus_tokens, accept_stride, batch_size
     )
 
 
@@ -70,25 +132,79 @@ def fill_accept_out_cache_loc(
         tl.store(accept_out_cache_loc + dst, value)
 
 
+class FillAcceptOutCacheLoc(BaseFusedOp):
+    """Compact accepted ``out_cache_loc[accept_index[i]]`` skipping -1 sentinels."""
+
+    def forward_native(
+        self,
+        accept_index: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        accept_out_cache_loc: torch.Tensor,
+        size: int,
+    ) -> None:
+        flat = accept_index.reshape(-1)[:size]
+        valid = flat > -1
+        valid_idx = flat[valid].to(torch.int64)
+        n_valid = int(valid_idx.shape[0])
+        if n_valid > 0:
+            gathered = out_cache_loc.index_select(0, valid_idx).to(
+                accept_out_cache_loc.dtype
+            )
+            accept_out_cache_loc[:n_valid].copy_(gathered)
+
+    def forward_cpu(
+        self,
+        accept_index: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        accept_out_cache_loc: torch.Tensor,
+        size: int,
+    ) -> None:
+        if _is_cpu:
+            fill_accept_out_cache_loc_cpu(
+                accept_index,
+                out_cache_loc,
+                accept_out_cache_loc,
+            )
+            return
+        self.forward_native(accept_index, out_cache_loc, accept_out_cache_loc, size)
+
+    def forward_triton(
+        self,
+        accept_index: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        accept_out_cache_loc: torch.Tensor,
+        size: int,
+    ) -> None:
+        fill_accept_out_cache_loc[(size,)](
+            accept_index,
+            out_cache_loc,
+            accept_out_cache_loc,
+            next_power_of_2(size),
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FILL_ACCEPT_OUT_CACHE_LOC = FillAcceptOutCacheLoc()
+
+
 def fill_accept_out_cache_loc_func(
     accept_index: torch.Tensor,
     out_cache_loc: torch.Tensor,
     accept_out_cache_loc: torch.Tensor,  # mutable
     size: int,
 ):
-    if _is_cpu:
-        fill_accept_out_cache_loc_cpu(
-            accept_index,
-            out_cache_loc,
-            accept_out_cache_loc,
+    if accept_index.device.type == "cpu" and not _is_cpu:
+        _FILL_ACCEPT_OUT_CACHE_LOC.forward_native(
+            accept_index, out_cache_loc, accept_out_cache_loc, size
         )
         return
-    fill_accept_out_cache_loc[(size,)](
-        accept_index,
-        out_cache_loc,
-        accept_out_cache_loc,
-        next_power_of_2(size),
-    )
+    _FILL_ACCEPT_OUT_CACHE_LOC(accept_index, out_cache_loc, accept_out_cache_loc, size)
 
 
 @triton.jit(do_not_specialize=["BS", "PREDICT_SIZE"])

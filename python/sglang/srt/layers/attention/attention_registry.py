@@ -44,6 +44,8 @@ if TYPE_CHECKING:
 ATTENTION_BACKENDS = {}
 OOT_ATTENTION_BACKENDS = {}
 OOT_LINEAR_ATTENTION_BACKENDS = {}
+OOT_ATTENTION_WRAPPERS = {}
+OOT_DRAFT_ATTENTION_BACKENDS = {}
 HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
 
 
@@ -65,6 +67,32 @@ def register_oot_linear_attention_backend(backend_class_name, factory, platform_
     OOT_LINEAR_ATTENTION_BACKENDS.setdefault(platform_key, {})[backend_class_name] = (
         factory
     )
+
+
+def register_oot_attention_wrapper(wrapper_fn, platform_key):
+    """Register a platform wrapper consulted by ``attn_backend_wrapper``.
+
+    ``wrapper_fn(runner, full_attn_backend)`` returns a wrapped
+    ``AttentionBackend``, or ``None`` to fall through to default logic.
+    """
+    OOT_ATTENTION_WRAPPERS[platform_key] = wrapper_fn
+
+
+def register_oot_draft_attention_backend(
+    backend_name,
+    *,
+    decode_factory=None,
+    extend_factory=None,
+    platform_key,
+):
+    """Register platform factories for ``DraftBackendFactory``."""
+    entry = OOT_DRAFT_ATTENTION_BACKENDS.setdefault(platform_key, {}).setdefault(
+        backend_name, {}
+    )
+    if decode_factory is not None:
+        entry["decode"] = decode_factory
+    if extend_factory is not None:
+        entry["extend"] = extend_factory
 
 
 def _create_linear_attention_backend(runner, fallback):
@@ -445,6 +473,17 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
     Wrapper for special models like hybrid GDN, so we don't
     need to change the code of the original attention backend.
     """
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_out_of_tree():
+        oot_wrapper = OOT_ATTENTION_WRAPPERS.get(
+            current_platform.get_dispatch_key_name()
+        )
+        if oot_wrapper is not None:
+            wrapped = oot_wrapper(runner, full_attn_backend)
+            if wrapped is not None:
+                return wrapped
+
     assert not (
         hybrid_gdn_config(runner.model_config) is not None and runner.use_mla_backend
     ), "hybrid_gdn can only be used with non-MLA models."

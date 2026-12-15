@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
+
 
 @triton.jit
 def _gather_rows_kernel(
@@ -57,22 +59,13 @@ def _empty_like_rows(buf: torch.Tensor, m: int) -> torch.Tensor:
     return torch.empty((m, *buf.shape[1:]), dtype=buf.dtype, device=buf.device)
 
 
-def gather_spec_extras(
+def _gather_spec_extras_triton(
     indices: torch.Tensor,
     topk_p_buf: torch.Tensor,
     topk_index_buf: torch.Tensor,
     output_tokens_buf: torch.Tensor,
     hidden_states_buf: Optional[torch.Tensor],
 ):
-    """Gather spec extras (topk_p / topk_index / bonus_tokens / optional hidden
-    states) by a shared row index in a single fused Triton launch (one kernel
-    for all buffers) instead of one advanced-index gather per buffer.
-    `hidden_states_buf` is None when the build does not capture hidden states."""
-    # Source buffers are allocated once (torch.empty/full) and only ever mutated
-    # in place, so they are guaranteed row-contiguous. `indices` flows from
-    # several producers (req_pool_indices, filtered/merged future_indices); the
-    # kernel addresses it linearly, so normalize layout here (no-op when already
-    # contiguous) to avoid a silent wrong-result on a strided index tensor.
     indices = indices.contiguous()
     m = indices.shape[0]
     has_hidden = hidden_states_buf is not None
@@ -115,3 +108,68 @@ def gather_spec_extras(
         BLOCK=block,
     )
     return topk_p, topk_index, bonus_tokens, hidden_states
+
+
+class GatherSpecExtras(BaseFusedOp):
+    """Multi-platform row gather for Overlap Scheduler FutureMap spec extras."""
+
+    def forward_native(
+        self,
+        indices: torch.Tensor,
+        topk_p_buf: torch.Tensor,
+        topk_index_buf: torch.Tensor,
+        output_tokens_buf: torch.Tensor,
+        hidden_states_buf: Optional[torch.Tensor],
+    ):
+        idx = indices.to(torch.int64).contiguous()
+        topk_p = topk_p_buf.index_select(0, idx)
+        topk_index = topk_index_buf.index_select(0, idx)
+        bonus_tokens = output_tokens_buf.index_select(0, idx)
+        hidden_states = (
+            hidden_states_buf.index_select(0, idx)
+            if hidden_states_buf is not None
+            else None
+        )
+        return topk_p, topk_index, bonus_tokens, hidden_states
+
+    def forward_triton(
+        self,
+        indices: torch.Tensor,
+        topk_p_buf: torch.Tensor,
+        topk_index_buf: torch.Tensor,
+        output_tokens_buf: torch.Tensor,
+        hidden_states_buf: Optional[torch.Tensor],
+    ):
+        return _gather_spec_extras_triton(
+            indices, topk_p_buf, topk_index_buf, output_tokens_buf, hidden_states_buf
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_GATHER_SPEC_EXTRAS = GatherSpecExtras()
+
+
+def gather_spec_extras(
+    indices: torch.Tensor,
+    topk_p_buf: torch.Tensor,
+    topk_index_buf: torch.Tensor,
+    output_tokens_buf: torch.Tensor,
+    hidden_states_buf: Optional[torch.Tensor],
+):
+    """Gather spec extras (topk_p / topk_index / bonus_tokens / optional hidden
+    states) by a shared row index in a single fused Triton launch (one kernel
+    for all buffers) instead of one advanced-index gather per buffer.
+    `hidden_states_buf` is None when the build does not capture hidden states."""
+    if indices.device.type == "cpu":
+        return _GATHER_SPEC_EXTRAS.forward_native(
+            indices, topk_p_buf, topk_index_buf, output_tokens_buf, hidden_states_buf
+        )
+    return _GATHER_SPEC_EXTRAS(
+        indices, topk_p_buf, topk_index_buf, output_tokens_buf, hidden_states_buf
+    )

@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -82,6 +83,121 @@ def assign_draft_cache_locs_contiguous(
                 )
 
 
+class AssignDraftCacheLocsContiguous(BaseFusedOp):
+    """Gather each request's contiguous ``topk * num_cols`` draft cache slots."""
+
+    def forward_native(
+        self,
+        req_pool_indices: torch.Tensor,
+        req_to_token: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        topk: int,
+        num_cols: int,
+        positions: Optional[torch.Tensor] = None,
+        mrope: Optional[torch.Tensor] = None,
+    ) -> None:
+        bs = int(req_pool_indices.shape[0])
+        copy_len = int(topk) * int(num_cols)
+        if bs > 0 and copy_len > 0:
+            dev = req_to_token.device
+            offs = torch.arange(copy_len, dtype=torch.int64, device=dev)
+            rows = req_pool_indices.to(torch.int64).unsqueeze(1)
+            cols = seq_lens.to(torch.int64).unsqueeze(1) + offs.unsqueeze(0)
+            flat_idx = (rows * int(req_to_token.shape[1]) + cols).reshape(-1)
+            gathered = (
+                req_to_token.reshape(-1)
+                .index_select(0, flat_idx)
+                .to(out_cache_loc.dtype)
+            )
+            out_cache_loc.copy_(gathered)
+        if positions is not None:
+            pos_src = (
+                seq_lens.unsqueeze(1).expand(bs, int(topk)).reshape(-1)
+                if int(topk) > 1
+                else seq_lens
+            )
+            positions.copy_(pos_src.to(positions.dtype))
+        if mrope is not None:
+            pos_src = (
+                seq_lens.unsqueeze(1).expand(bs, int(topk)).reshape(-1)
+                if int(topk) > 1
+                else seq_lens
+            )
+            mrope.copy_(pos_src.to(mrope.dtype))
+
+    def forward_cpu(
+        self,
+        req_pool_indices: torch.Tensor,
+        req_to_token: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        topk: int,
+        num_cols: int,
+        positions: Optional[torch.Tensor] = None,
+        mrope: Optional[torch.Tensor] = None,
+    ) -> None:
+        if _is_cpu:
+            assert positions is None and mrope is None, "CPU writes no positions"
+            assign_draft_cache_locs_contiguous_cpu(
+                req_pool_indices,
+                req_to_token,
+                seq_lens,
+                out_cache_loc,
+                req_to_token.shape[1],
+                topk,
+                num_cols,
+            )
+            return
+        self.forward_native(
+            req_pool_indices,
+            req_to_token,
+            seq_lens,
+            out_cache_loc,
+            topk,
+            num_cols,
+            positions=positions,
+            mrope=mrope,
+        )
+
+    def forward_triton(
+        self,
+        req_pool_indices: torch.Tensor,
+        req_to_token: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        topk: int,
+        num_cols: int,
+        positions: Optional[torch.Tensor] = None,
+        mrope: Optional[torch.Tensor] = None,
+    ) -> None:
+        bs = seq_lens.shape[0]
+        assign_draft_cache_locs_contiguous[(bs,)](
+            req_pool_indices,
+            req_to_token,
+            seq_lens,
+            out_cache_loc,
+            req_to_token.shape[1],
+            topk,
+            num_cols,
+            positions=positions,
+            mrope=mrope,
+            BS=bs,
+            WRITE_POSITIONS=positions is not None,
+            WRITE_MROPE=mrope is not None,
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_ASSIGN_DRAFT_CACHE_LOCS_CONTIGUOUS = AssignDraftCacheLocsContiguous()
+
+
 def assign_draft_cache_locs_contiguous_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -94,32 +210,27 @@ def assign_draft_cache_locs_contiguous_func(
 ):
     """Copy each request's ``topk * num_cols`` slots from ``seq_lens`` on, and
     write the draft positions when ``positions`` is given."""
-    if _is_cpu:
-        assert positions is None and mrope is None, "CPU writes no positions"
-        assign_draft_cache_locs_contiguous_cpu(
+    if req_to_token.device.type == "cpu" and not _is_cpu:
+        _ASSIGN_DRAFT_CACHE_LOCS_CONTIGUOUS.forward_native(
             req_pool_indices,
             req_to_token,
             seq_lens,
             out_cache_loc,
-            req_to_token.shape[1],
             topk,
             num_cols,
+            positions=positions,
+            mrope=mrope,
         )
         return
-    bs = seq_lens.shape[0]
-    assign_draft_cache_locs_contiguous[(bs,)](
+    _ASSIGN_DRAFT_CACHE_LOCS_CONTIGUOUS(
         req_pool_indices,
         req_to_token,
         seq_lens,
         out_cache_loc,
-        req_to_token.shape[1],
         topk,
         num_cols,
         positions=positions,
         mrope=mrope,
-        BS=bs,
-        WRITE_POSITIONS=positions is not None,
-        WRITE_MROPE=mrope is not None,
     )
 
 
@@ -760,32 +871,91 @@ def assign_extend_cache_locs_func(
         return out_cache_loc
 
 
+class FillFrontOutCacheLoc(BaseFusedOp):
+    """Pack the first ``num_front[i]`` slots of each request's window."""
+
+    def forward_native(
+        self,
+        num_front: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        front_out_cache_loc: torch.Tensor,
+    ) -> None:
+        bs = num_front.numel()
+        if bs <= 0:
+            return
+        window = out_cache_loc.view(bs, -1)
+        counts = num_front.to("cpu").tolist()
+        pt = 0
+        for i, cnt in enumerate(counts):
+            c = int(cnt)
+            if c > 0:
+                front_out_cache_loc[pt : pt + c].copy_(
+                    window[i, :c].to(front_out_cache_loc.dtype)
+                )
+                pt += c
+
+    def forward_cpu(
+        self,
+        num_front: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        front_out_cache_loc: torch.Tensor,
+    ) -> None:
+        if _is_cpu:
+            bs = num_front.numel()
+            window = out_cache_loc.view(bs, -1)
+            rows = torch.arange(bs, device=window.device)
+            starts = torch.zeros_like(num_front)
+            assign_extend_cache_locs_cpu(
+                rows,
+                window.int(),
+                starts,
+                num_front,
+                front_out_cache_loc,
+                window.shape[1],
+            )
+            return
+        self.forward_native(num_front, out_cache_loc, front_out_cache_loc)
+
+    def forward_triton(
+        self,
+        num_front: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        front_out_cache_loc: torch.Tensor,
+    ) -> None:
+        bs = num_front.numel()
+        window = out_cache_loc.view(bs, -1)
+        rows = torch.arange(bs, device=window.device)
+        starts = torch.zeros_like(num_front)
+        assign_extend_cache_locs[(bs,)](
+            rows,
+            window,
+            starts,
+            num_front,
+            front_out_cache_loc,
+            window.shape[1],
+            next_power_of_2(bs),
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FILL_FRONT_OUT_CACHE_LOC = FillFrontOutCacheLoc()
+
+
 def fill_front_out_cache_loc_func(
     num_front: torch.Tensor,
     out_cache_loc: torch.Tensor,
     front_out_cache_loc: torch.Tensor,  # mutable
 ):
     """Pack the first ``num_front[i]`` slots of request i's window in ``out_cache_loc``."""
-    bs = num_front.numel()
-    window = out_cache_loc.view(bs, -1)
-    rows = torch.arange(bs, device=window.device)
-    starts = torch.zeros_like(num_front)
-    if _is_cpu:
-        assign_extend_cache_locs_cpu(
-            rows,
-            window.int(),
-            starts,
-            num_front,
-            front_out_cache_loc,
-            window.shape[1],
+    if out_cache_loc.device.type == "cpu" and not _is_cpu:
+        _FILL_FRONT_OUT_CACHE_LOC.forward_native(
+            num_front, out_cache_loc, front_out_cache_loc
         )
         return
-    assign_extend_cache_locs[(bs,)](
-        rows,
-        window,
-        starts,
-        num_front,
-        front_out_cache_loc,
-        window.shape[1],
-        next_power_of_2(bs),
-    )
+    _FILL_FRONT_OUT_CACHE_LOC(num_front, out_cache_loc, front_out_cache_loc)

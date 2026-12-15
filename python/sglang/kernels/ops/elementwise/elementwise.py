@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip
@@ -56,30 +57,13 @@ def _fused_sigmoid_mul_kernel(
         tl.store(output_ptr + attn_off, result, mask=mask)
 
 
-def fused_sigmoid_mul(
+def _fused_sigmoid_mul_triton(
     attn_output: torch.Tensor,
     gate: torch.Tensor,
     inplace: bool = False,
     quant: bool = False,
     round_sigmoid: bool = False,
 ) -> torch.Tensor:
-    """
-    Fused sigmoid-mul for attention output gating.
-
-    Equivalent to: attn_output * sigmoid(gate)
-
-    The production Qwen3.5 path passes a 3D strided gate. A single hidden-block
-    Triton kernel handles both that path and flat contiguous inputs.
-
-    When inplace=True, writes result back to attn_output and returns it.
-
-    Supports strided gate: if gate is 3D (num_tokens, num_heads, head_dim)
-    and attn_output is 2D (num_tokens, hidden_dim), the kernel reads gate
-    via explicit strides without requiring a contiguous copy.
-
-    ``round_sigmoid`` rounds the sigmoid to the gate dtype before the multiply,
-    matching the two-op torch spelling bit for bit.
-    """
     if gate.ndim == 3 and attn_output.ndim == 2:
         # Strided gate path: gate is 3D (num_tokens, num_heads, head_dim)
         num_tokens, num_heads, head_dim = gate.shape
@@ -130,6 +114,101 @@ def fused_sigmoid_mul(
         **pdl_kwargs,
     )
     return (q, s) if quant else out
+
+
+class FusedSigmoidMul(BaseFusedOp):
+    """Multi-platform ``attn_output * sigmoid(gate)`` with optional FP8 row quant."""
+
+    def forward_native(
+        self,
+        attn_output: torch.Tensor,
+        gate: torch.Tensor,
+        inplace: bool = False,
+        quant: bool = False,
+        round_sigmoid: bool = False,
+    ):
+        g = gate.reshape(attn_output.shape)
+        if round_sigmoid:
+            sig = torch.sigmoid(g)
+            res = attn_output * sig
+        else:
+            res = (attn_output.float() * torch.sigmoid(g.float())).to(attn_output.dtype)
+        if inplace:
+            attn_output.copy_(res)
+            res = attn_output
+        if quant:
+            y = res.float()
+            s = (y.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)) / 448.0
+            q = (y / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return q, s.view(-1, 1)
+        return res
+
+    def forward_triton(
+        self,
+        attn_output: torch.Tensor,
+        gate: torch.Tensor,
+        inplace: bool = False,
+        quant: bool = False,
+        round_sigmoid: bool = False,
+    ):
+        return _fused_sigmoid_mul_triton(
+            attn_output,
+            gate,
+            inplace=inplace,
+            quant=quant,
+            round_sigmoid=round_sigmoid,
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FUSED_SIGMOID_MUL = FusedSigmoidMul()
+
+
+def fused_sigmoid_mul(
+    attn_output: torch.Tensor,
+    gate: torch.Tensor,
+    inplace: bool = False,
+    quant: bool = False,
+    round_sigmoid: bool = False,
+) -> torch.Tensor:
+    """
+    Fused sigmoid-mul for attention output gating.
+
+    Equivalent to: attn_output * sigmoid(gate)
+
+    The production Qwen3.5 path passes a 3D strided gate. A single hidden-block
+    Triton kernel handles both that path and flat contiguous inputs.
+
+    When inplace=True, writes result back to attn_output and returns it.
+
+    Supports strided gate: if gate is 3D (num_tokens, num_heads, head_dim)
+    and attn_output is 2D (num_tokens, hidden_dim), the kernel reads gate
+    via explicit strides without requiring a contiguous copy.
+
+    ``round_sigmoid`` rounds the sigmoid to the gate dtype before the multiply,
+    matching the two-op torch spelling bit for bit.
+    """
+    if attn_output.device.type == "cpu":
+        return _FUSED_SIGMOID_MUL.forward_native(
+            attn_output,
+            gate,
+            inplace=inplace,
+            quant=quant,
+            round_sigmoid=round_sigmoid,
+        )
+    return _FUSED_SIGMOID_MUL(
+        attn_output,
+        gate,
+        inplace=inplace,
+        quant=quant,
+        round_sigmoid=round_sigmoid,
+    )
 
 
 @triton.jit

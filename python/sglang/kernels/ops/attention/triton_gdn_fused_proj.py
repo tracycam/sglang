@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import _gdn_gating_values
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
@@ -108,7 +109,7 @@ def fused_qkvzba_split_reshape_cat_kernel(
         tl.store(blk_a_st_ptr, tl.load(blk_a_ptr))
 
 
-def fused_qkvzba_split_reshape_cat(
+def _fused_qkvzba_split_reshape_cat_triton(
     mixed_qkvz,
     mixed_ba,
     num_heads_qk,
@@ -152,6 +153,78 @@ def fused_qkvzba_split_reshape_cat(
         num_stages=3,
     )
     return mixed_qkv, z, b, a
+
+
+class FusedQkvzbaSplitReshapeCat(BaseFusedOp):
+    """Multi-platform interleaved GDN QKVZ/BA projection split."""
+
+    def forward_native(
+        self,
+        mixed_qkvz,
+        mixed_ba,
+        num_heads_qk,
+        num_heads_v,
+        head_qk,
+        head_v,
+    ):
+        T = int(mixed_qkvz.shape[0])
+        v_per_g = num_heads_v // num_heads_qk
+        grp = mixed_qkvz.view(T, num_heads_qk, 2 * head_qk + 2 * v_per_g * head_v)
+        q, k, v, z = torch.split(
+            grp, [head_qk, head_qk, v_per_g * head_v, v_per_g * head_v], dim=-1
+        )
+        mixed_qkv = torch.cat(
+            [q.reshape(T, -1), k.reshape(T, -1), v.reshape(T, -1)], dim=-1
+        ).contiguous()
+        z_out = z.contiguous().view(T, num_heads_v, head_v)
+        ba_grp = mixed_ba.view(T, num_heads_qk, 2 * v_per_g)
+        b_g, a_g = torch.split(ba_grp, [v_per_g, v_per_g], dim=-1)
+        return (
+            mixed_qkv,
+            z_out,
+            b_g.reshape(T, num_heads_v).contiguous(),
+            a_g.reshape(T, num_heads_v).contiguous(),
+        )
+
+    def forward_triton(
+        self,
+        mixed_qkvz,
+        mixed_ba,
+        num_heads_qk,
+        num_heads_v,
+        head_qk,
+        head_v,
+    ):
+        return _fused_qkvzba_split_reshape_cat_triton(
+            mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FUSED_QKVZBA_SPLIT = FusedQkvzbaSplitReshapeCat()
+
+
+def fused_qkvzba_split_reshape_cat(
+    mixed_qkvz,
+    mixed_ba,
+    num_heads_qk,
+    num_heads_v,
+    head_qk,
+    head_v,
+):
+    if mixed_qkvz.device.type == "cpu":
+        return _FUSED_QKVZBA_SPLIT.forward_native(
+            mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+        )
+    return _FUSED_QKVZBA_SPLIT(
+        mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+    )
 
 
 # =============================================================================
@@ -270,7 +343,7 @@ def fused_qkvzba_split_reshape_cat_contiguous_kernel(
         tl.store(blk_a_st_ptr, tl.load(blk_a_ptr))
 
 
-def fused_qkvzba_split_reshape_cat_contiguous(
+def _fused_qkvzba_split_reshape_cat_contiguous_triton(
     mixed_qkvz,
     mixed_ba,
     num_heads_qk,
@@ -278,18 +351,6 @@ def fused_qkvzba_split_reshape_cat_contiguous(
     head_qk,
     head_v,
 ):
-    """Fused split/reshape/cat for CONTIGUOUS input format (Qwen3.5).
-
-    Input layout:
-        mixed_qkvz: [all_q | all_k | all_v | all_z]
-        mixed_ba:   [all_b | all_a]
-
-    Output layout (same as fused_qkvzba_split_reshape_cat):
-        mixed_qkv: [all_q | all_k | all_v]  (z stripped)
-        z: [num_v_heads, head_v]
-        b: [num_v_heads]
-        a: [num_v_heads]
-    """
     batch, seq_len = mixed_qkvz.shape[0], 1
     qkv_dim_t = num_heads_qk * head_qk * 2 + num_heads_v * head_v
     mixed_qkv = torch.empty(
@@ -340,6 +401,83 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         num_stages=3,
     )
     return mixed_qkv, z, b, a
+
+
+class FusedQkvzbaSplitReshapeCatContiguous(BaseFusedOp):
+    """Multi-platform contiguous GDN QKVZ/BA projection split."""
+
+    def forward_native(
+        self,
+        mixed_qkvz,
+        mixed_ba,
+        num_heads_qk,
+        num_heads_v,
+        head_qk,
+        head_v,
+    ):
+        T = int(mixed_qkvz.shape[0])
+        qkv_dim = num_heads_qk * head_qk * 2 + num_heads_v * head_v
+        z_dim = num_heads_v * head_v
+        mixed_qkv, z_flat = torch.split(mixed_qkvz, [qkv_dim, z_dim], dim=-1)
+        b, a = torch.split(mixed_ba, [num_heads_v, num_heads_v], dim=-1)
+        return (
+            mixed_qkv.contiguous(),
+            z_flat.contiguous().view(T, num_heads_v, head_v),
+            b.contiguous(),
+            a.contiguous(),
+        )
+
+    def forward_triton(
+        self,
+        mixed_qkvz,
+        mixed_ba,
+        num_heads_qk,
+        num_heads_v,
+        head_qk,
+        head_v,
+    ):
+        return _fused_qkvzba_split_reshape_cat_contiguous_triton(
+            mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FUSED_QKVZBA_SPLIT_CONTIGUOUS = FusedQkvzbaSplitReshapeCatContiguous()
+
+
+def fused_qkvzba_split_reshape_cat_contiguous(
+    mixed_qkvz,
+    mixed_ba,
+    num_heads_qk,
+    num_heads_v,
+    head_qk,
+    head_v,
+):
+    """Fused split/reshape/cat for CONTIGUOUS input format (Qwen3.5).
+
+    Input layout:
+        mixed_qkvz: [all_q | all_k | all_v | all_z]
+        mixed_ba:   [all_b | all_a]
+
+    Output layout (same as fused_qkvzba_split_reshape_cat):
+        mixed_qkv: [all_q | all_k | all_v]  (z stripped)
+        z: [num_v_heads, head_v]
+        b: [num_v_heads]
+        a: [num_v_heads]
+    """
+    if mixed_qkvz.device.type == "cpu":
+        return _FUSED_QKVZBA_SPLIT_CONTIGUOUS.forward_native(
+            mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+        )
+    return _FUSED_QKVZBA_SPLIT_CONTIGUOUS(
+        mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v
+    )
 
 
 def qwen3_5_gdn_prefill_projection_views(

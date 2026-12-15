@@ -2,6 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
+from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.interface import reject_out_of_tree_path
+
 # The final-token pass of ``speculative_sampling_classic_kernel`` scans the whole
 # vocabulary twice inside one program per request, so a launch costs about as much at
 # one request as at many. ``_split_*`` below run that same arithmetic on a
@@ -661,7 +665,7 @@ def _chain_speculative_sampling_split(
     return True
 
 
-def chain_speculative_sampling_triton(
+def _chain_speculative_sampling_triton_impl(
     predicts,
     accept_index,
     accept_token_num,
@@ -738,4 +742,63 @@ def chain_speculative_sampling_triton(
         BLOCK_VERIFICATION=block_verification,
         BLOCK_REDUCE=block_reduce,
         num_warps=num_warps,
+    )
+
+
+class ChainSpeculativeSampling(BaseFusedOp):
+    """Multi-platform chain rejection speculative sampling operator."""
+
+    def forward_native(self, *args, **kwargs):
+        reject_out_of_tree_path(
+            current_platform, subsystem="chain speculative rejection sampling"
+        )
+
+    def forward_triton(self, *args, **kwargs):
+        return _chain_speculative_sampling_triton_impl(*args, **kwargs)
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_CHAIN_SPECULATIVE_SAMPLING = ChainSpeculativeSampling()
+
+
+def chain_speculative_sampling_triton(
+    predicts,
+    accept_index,
+    accept_token_num,
+    candidates,
+    retrive_index,
+    retrive_next_token,
+    retrive_next_sibling,  # not used in chain verification
+    uniform_samples,
+    uniform_samples_for_final_sampling,
+    target_probs,
+    draft_probs,
+    threshold_single,
+    threshold_acc,
+    deterministic,  # not used
+    *,
+    block_verification: bool = False,
+):
+    return _CHAIN_SPECULATIVE_SAMPLING(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        retrive_index,
+        retrive_next_token,
+        retrive_next_sibling,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_probs,
+        threshold_single,
+        threshold_acc,
+        deterministic,
+        block_verification=block_verification,
     )

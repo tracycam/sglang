@@ -62,10 +62,27 @@ class DraftBackendFactory:
         )
         backend_type = self.draft_attn_backend or configured
 
-        if backend_type not in backend_map:
-            raise ValueError(error_template.format(backend_type=backend_type))
+        oot_factory = None
+        from sglang.srt.platforms import current_platform
 
-        stamp, backend = backend_map[backend_type]()
+        if current_platform.is_out_of_tree():
+            from sglang.srt.layers.attention.attention_registry import (
+                OOT_DRAFT_ATTENTION_BACKENDS,
+            )
+
+            phase_key = "decode" if stamps_children else "extend"
+            oot_entry = OOT_DRAFT_ATTENTION_BACKENDS.get(
+                current_platform.get_dispatch_key_name(), {}
+            ).get(backend_type)
+            if oot_entry is not None:
+                oot_factory = oot_entry.get(phase_key)
+
+        if oot_factory is not None:
+            stamp, backend = backend_type, oot_factory(self)
+        elif backend_type not in backend_map:
+            raise ValueError(error_template.format(backend_type=backend_type))
+        else:
+            stamp, backend = backend_map[backend_type]()
         if backend is not None:
             if stamps_children:
                 from sglang.srt.layers.attention.attention_registry import (

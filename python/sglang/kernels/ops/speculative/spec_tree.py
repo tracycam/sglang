@@ -17,6 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import reject_out_of_tree_path
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_musa, is_npu, is_xpu
@@ -477,21 +478,49 @@ def verify_tree_greedy_triton(
     )
 
 
-def verify_tree_greedy_func(
-    predicts: torch.Tensor,
-    accept_index: torch.Tensor,
-    accept_token_num: torch.Tensor,
-    candidates: torch.Tensor,
-    retrieve_index: torch.Tensor,
-    retrieve_next_token: torch.Tensor,
-    retrieve_next_sibling: torch.Tensor,
-    target_predict: torch.Tensor,
-):
-    if _is_cuda or _is_hip or _is_musa:
-        if _is_cuda or _is_hip:
-            from sglang.kernels.ops.speculative.tree import verify_tree_greedy
-        else:
-            from sgl_kernel import verify_tree_greedy
+class VerifyTreeGreedy(BaseFusedOp):
+    """Multi-platform greedy tree/chain verification operator."""
+
+    def forward_native(
+        self,
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        target_predict: torch.Tensor,
+    ):
+        if _is_cpu:
+            sgl_verify_tree_greedy_cpu(
+                predicts=predicts,
+                accept_index=accept_index,
+                accept_token_num=accept_token_num,
+                candidates=candidates,
+                retrive_index=retrieve_index,
+                retrive_next_token=retrieve_next_token,
+                retrive_next_sibling=retrieve_next_sibling,
+                target_predict=target_predict,
+            )
+            return predicts, accept_index, accept_token_num
+        reject_out_of_tree_path(
+            current_platform, subsystem="EAGLE greedy tree verification"
+        )
+        return predicts, accept_index, accept_token_num
+
+    def forward_cuda(
+        self,
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        target_predict: torch.Tensor,
+    ):
+        from sglang.kernels.ops.speculative.tree import verify_tree_greedy
 
         verify_tree_greedy(
             predicts=predicts,  # mutable
@@ -504,22 +533,66 @@ def verify_tree_greedy_func(
             retrive_next_sibling=retrieve_next_sibling,
             target_predict=target_predict,
         )
+        return predicts, accept_index, accept_token_num
 
-    elif _is_cpu:
-        sgl_verify_tree_greedy_cpu(
-            predicts=predicts,  # mutable
-            accept_index=accept_index,  # mutable
-            accept_token_num=accept_token_num,  # mutable
+    def forward_musa(
+        self,
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        target_predict: torch.Tensor,
+    ):
+        from sgl_kernel import verify_tree_greedy
+
+        verify_tree_greedy(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
             candidates=candidates,
-            # kwarg LHS retained as `retrive_*` to match the CUDA op schema, so
-            # the CPU/CUDA call sites stay grep-symmetric.
             retrive_index=retrieve_index,
             retrive_next_token=retrieve_next_token,
             retrive_next_sibling=retrieve_next_sibling,
             target_predict=target_predict,
         )
+        return predicts, accept_index, accept_token_num
 
-    elif _is_npu:
+    def forward_cpu(
+        self,
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        target_predict: torch.Tensor,
+    ):
+        return self.forward_native(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrieve_index=retrieve_index,
+            retrieve_next_token=retrieve_next_token,
+            retrieve_next_sibling=retrieve_next_sibling,
+            target_predict=target_predict,
+        )
+
+    def forward_npu(
+        self,
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        target_predict: torch.Tensor,
+    ):
         from sgl_kernel_npu.sample.verify_tree_greedy import verify_tree_greedy
 
         verify_tree_greedy(
@@ -527,13 +600,24 @@ def verify_tree_greedy_func(
             accept_index=accept_index,
             accept_token_num=accept_token_num,
             candidates=candidates,
-            # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
             retrive_index=retrieve_index,
             retrive_next_token=retrieve_next_token,
             retrive_next_sibling=retrieve_next_sibling,
             target_predict=target_predict,
         )
-    elif _is_xpu:
+        return predicts, accept_index, accept_token_num
+
+    def forward_xpu(
+        self,
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        retrieve_index: torch.Tensor,
+        retrieve_next_token: torch.Tensor,
+        retrieve_next_sibling: torch.Tensor,
+        target_predict: torch.Tensor,
+    ):
         verify_tree_greedy_triton(
             predicts=predicts,
             accept_index=accept_index,
@@ -544,8 +628,29 @@ def verify_tree_greedy_func(
             retrieve_next_sibling=retrieve_next_sibling,
             target_predict=target_predict,
         )
-    else:
-        reject_out_of_tree_path(
-            current_platform, subsystem="EAGLE greedy tree verification"
-        )
-    return predicts, accept_index, accept_token_num
+        return predicts, accept_index, accept_token_num
+
+
+_VERIFY_TREE_GREEDY = VerifyTreeGreedy()
+
+
+def verify_tree_greedy_func(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    retrieve_index: torch.Tensor,
+    retrieve_next_token: torch.Tensor,
+    retrieve_next_sibling: torch.Tensor,
+    target_predict: torch.Tensor,
+):
+    return _VERIFY_TREE_GREEDY(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        retrieve_index=retrieve_index,
+        retrieve_next_token=retrieve_next_token,
+        retrieve_next_sibling=retrieve_next_sibling,
+        target_predict=target_predict,
+    )

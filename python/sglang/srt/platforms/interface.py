@@ -66,6 +66,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     ``supports_pynccl``: model-parallel groups create a PyNccl communicator
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
+    ``mamba_conv_window_dedup``: the platform's Mamba conv-state kernels accept
+    overlapping ``as_strided`` sliding-window views during speculative verify.
+    Read for out-of-tree platforms; False keeps dense independent windows.
     """
 
     supports_triton: bool = False
@@ -73,6 +76,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
+    mamba_conv_window_dedup: bool = False
 
 
 class SRTPlatform(DeviceMixin):

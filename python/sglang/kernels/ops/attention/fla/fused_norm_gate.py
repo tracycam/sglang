@@ -4,10 +4,12 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.utils import (
     cdiv,
@@ -404,7 +406,7 @@ def rms_norm_gated(
     )
 
 
-class FusedRMSNormGated(nn.Module):
+class FusedRMSNormGated(BaseFusedOp):
     def __init__(
         self,
         hidden_size: int,
@@ -431,7 +433,10 @@ class FusedRMSNormGated(nn.Module):
             self.register_parameter("weight", None)
         self.register_parameter("bias", None)
 
-    def forward(
+    def _torch_compile_forward(self, num_tokens: int) -> None:
+        return None
+
+    def forward_native(
         self,
         x: torch.Tensor,
         g: torch.Tensor,
@@ -439,22 +444,73 @@ class FusedRMSNormGated(nn.Module):
         prenorm: bool = False,
         residual_in_fp32: bool = False,
     ) -> torch.Tensor:
-        if _use_cpu:
-            assert self.activation == "silu", (
-                "CPU rmsnorm_gated currently only supports activation silu"
-            )
-            return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
-                x, self.weight, g, self.eps
-            )
+        orig_dtype = x.dtype
+        x_f = x.float()
+        if residual is not None:
+            x_f = x_f + residual.float()
+        res_out = (
+            x_f if residual_in_fp32 else x_f.to(residual.dtype if residual is not None else orig_dtype)
+        )
+        rstd = torch.rsqrt(x_f.square().mean(dim=-1, keepdim=True) + self.eps)
+        y = x_f * rstd
+        if self.weight is not None:
+            y = y * self.weight.float()
+        if self.bias is not None:
+            y = y + self.bias.float()
+        g_f = g.float()
+        if self.activation in ("swish", "silu"):
+            y = y * F.silu(g_f)
         else:
-            return rms_norm_gated(
+            y = y * torch.sigmoid(g_f)
+        y = y.to(orig_dtype)
+        return (y, res_out) if prenorm else y
+
+    def forward_cpu(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor:
+        if not _use_cpu:
+            return self.forward_native(
                 x,
                 g,
-                self.weight,
-                self.bias,
-                self.activation,
                 residual=residual,
-                eps=self.eps,
                 prenorm=prenorm,
                 residual_in_fp32=residual_in_fp32,
             )
+        assert self.activation == "silu", (
+            "CPU rmsnorm_gated currently only supports activation silu"
+        )
+        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+            x, self.weight, g, self.eps
+        )
+
+    def forward_triton(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor:
+        return rms_norm_gated(
+            x,
+            g,
+            self.weight,
+            self.bias,
+            self.activation,
+            residual=residual,
+            eps=self.eps,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
