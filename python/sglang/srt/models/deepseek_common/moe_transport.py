@@ -1,6 +1,7 @@
 """MoE operand transport and completion, preserving source residual rows."""
 
 from contextlib import contextmanager, nullcontext
+import os
 
 import torch
 
@@ -12,6 +13,7 @@ from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather,
     attn_tp_all_gather_into_tensor,
     dp_gather_replicate,
+    dp_gather_replicate_async,
     dp_reduce_scatter_tensor,
     dp_reduce_scatterv_async,
     dp_scatter,
@@ -37,16 +39,35 @@ from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import get_bool_env_var, is_hip
 
 _is_hip = is_hip()
+_SHARED_EXPERT_LOCAL_ENV_SET = "SGLANG_DP_SHARED_EXPERT_LOCAL" in os.environ
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 
 
+def _wait_async_comm(handle_or_event) -> None:
+    """Join an async collective handle (device communicator) or CUDA event."""
+    if hasattr(handle_or_event, "wait"):
+        handle_or_event.wait()
+    else:
+        torch.cuda.current_stream().wait_event(handle_or_event)
+
+
+def _use_native_dp_reduce_scatter() -> bool:
+    if envs.SGLANG_DP_USE_REDUCE_SCATTER.is_set():
+        return envs.SGLANG_DP_USE_REDUCE_SCATTER.get()
+    if envs.SGLANG_DP_USE_REDUCE_SCATTER.get():
+        return True
+    device_comm = get_parallel().tp_group.get_available_device_comm()
+    return bool(getattr(device_comm, "supports_native_reduce_scatter", False))
+
+
 def shared_expert_runs_locally(moe):
-    """Whether the replicated shared expert can run before the DP gather."""
-    return (
-        SHARED_EXPERT_LOCAL
-        and moe.shared_experts is not None
-        and moe._shared_expert_tp1
-    )
+    """Whether the replicated shared expert can run on local DP rows."""
+    if moe.shared_experts is None or not moe._shared_expert_tp1:
+        return False
+    if _SHARED_EXPERT_LOCAL_ENV_SET:
+        return SHARED_EXPERT_LOCAL
+    device_comm = get_parallel().tp_group.get_available_device_comm()
+    return bool(getattr(device_comm, "supports_async_fork_join", False))
 
 
 @contextmanager
@@ -145,7 +166,7 @@ class MoeRowTransport(ComputeTransport):
         # Equal-chunk combine requires MAX_LEN padding and one attention rank
         # per DP shard; the variable-length path takes precedence.
         _use_reduce_scatter = (
-            envs.SGLANG_DP_USE_REDUCE_SCATTER.get()
+            _use_native_dp_reduce_scatter()
             and _use_tp_moe_gather
             and not _use_reduce_scatterv
             and not should_use_dp_reduce_scatterv()
@@ -183,15 +204,30 @@ class MoeRowTransport(ComputeTransport):
                 get_global_dp_buffer(get_parallel().tp_group),
                 hidden_states,
             )
-            if do_shared_local and local_hidden_states.shape[0] > 0:
-                _shared_local = moe._forward_shared_experts(local_hidden_states)
             # Pad rows are not refreshed during graph replay. Stale bf16-max
             # values can overflow the MoE and contaminate the combine output.
             if _is_hip:
                 _mask_dp_pad_rows(local_hidden_states, forward_batch)
-            # self_attn has already reduced across attention TP, so these hidden
-            # states are replicated and must not be summed by a partial gather.
-            dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
+            async_gather = (
+                dp_gather_replicate_async(
+                    hidden_states, local_hidden_states, forward_batch
+                )
+                if do_shared_local
+                else None
+            )
+            if async_gather is not None:
+                gather_handle, _gather_keepalive = async_gather
+                try:
+                    if local_hidden_states.shape[0] > 0:
+                        _shared_local = moe._forward_shared_experts(local_hidden_states)
+                finally:
+                    gather_handle.wait()
+            else:
+                if do_shared_local and local_hidden_states.shape[0] > 0:
+                    _shared_local = moe._forward_shared_experts(local_hidden_states)
+                # self_attn has already reduced across attention TP, so these hidden
+                # states are replicated and must not be summed by a partial gather.
+                dp_gather_replicate(hidden_states, local_hidden_states, forward_batch)
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -343,11 +379,6 @@ class MoeRowTransport(ComputeTransport):
 
 
 def _tbo_gather_moe_input(moe, local, batch, sub, do_shared_local):
-    shared_local = (
-        moe._forward_shared_experts(local)
-        if do_shared_local and local.shape[0] > 0
-        else None
-    )
     global_hidden = get_tbo_persistent_buffer(
         ("gh", sub),
         get_global_dp_buffer_len(),
@@ -356,6 +387,31 @@ def _tbo_gather_moe_input(moe, local, batch, sub, do_shared_local):
         local.device,
     )
     parallel = get_parallel()
+    tp_sizes = batch._tbo_tp_sizes
+    device_comm = parallel.tp_group.get_available_device_comm()
+    if (
+        parallel.attn_tp_size == 1
+        and device_comm is not None
+        and getattr(device_comm, "supports_async_fork_join", False)
+    ):
+        assert local.shape[0] == tp_sizes[parallel.tp_group.rank_in_group]
+        handle = device_comm.all_gather_async(global_hidden, local, sizes=tp_sizes)
+        try:
+            shared_local = (
+                moe._forward_shared_experts(local)
+                if do_shared_local and local.shape[0] > 0
+                else None
+            )
+        except Exception:
+            handle.wait()
+            raise
+        return global_hidden, handle, shared_local, local
+
+    shared_local = (
+        moe._forward_shared_experts(local)
+        if do_shared_local and local.shape[0] > 0
+        else None
+    )
     local_shard = (
         local
         if parallel.attn_tp_size == 1
@@ -363,7 +419,6 @@ def _tbo_gather_moe_input(moe, local, batch, sub, do_shared_local):
             parallel.attn_tp_rank
         ].contiguous()
     )
-    tp_sizes = batch._tbo_tp_sizes
     assert local_shard.shape[0] == tp_sizes[parallel.tp_group.rank_in_group]
     comm = get_dp_tbo_comm_stream()
     compute = torch.cuda.current_stream()
@@ -396,7 +451,7 @@ def _tbo_combine_moe_output(output, batch, sub):
 
 
 def _tbo_wait_moe_output(local, event, shared_local):
-    torch.cuda.current_stream().wait_event(event)
+    _wait_async_comm(event)
     return local + shared_local[: local.shape[0]] if shared_local is not None else local
 
 
@@ -448,11 +503,9 @@ class OverlappedMoeTransport(ComputeTransport):
 
     def release(self):
         events = (self.gather_event, self.combine_event)
-        if any(event is not None for event in events):
-            current = torch.cuda.current_stream()
-            for event in events:
-                if event is not None:
-                    current.wait_event(event)
+        for event in events:
+            if event is not None:
+                _wait_async_comm(event)
         self.gather_event = self.combine_event = None
         self.gather_keepalive = self.combine_keepalive = None
         self.global_hidden = self.local_out = self.shared_local = self.input = None
@@ -474,7 +527,7 @@ class OverlappedMoeTransport(ComputeTransport):
     def wait_gather(self):
         if self.gather_event is None:
             raise RuntimeError("TBO gather was not issued")
-        torch.cuda.current_stream().wait_event(self.gather_event)
+        _wait_async_comm(self.gather_event)
         self.gather_event = self.gather_keepalive = None
         return self.global_hidden
 

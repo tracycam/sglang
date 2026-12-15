@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -782,6 +783,7 @@ def _dp_gather_via_all_gather(
 # rank to max_len (all_gather) or all-reducing a sum_len zero-buffer (all_reduce),
 # gather exactly sum(per-rank tokens) via all_gatherv. Env-gated; only the simple
 # tp_size==attn_dp_size (attn_tp_size==1) case is supported for now (e.g. tp8, attn_dp8).
+_USE_DP_GATHERV_ENV_SET = "SGLANG_DP_USE_GATHERV" in os.environ
 _USE_DP_GATHERV = get_bool_env_var("SGLANG_DP_USE_GATHERV")
 
 _DP_GATHER_FP8_GROUP = 128
@@ -926,7 +928,8 @@ def _dp_gather_via_all_gatherv_fp8(
 def is_dp_gatherv_active() -> bool:
     """Variable-length DP-MoE gather/scatter (all_gatherv + reduce_scatterv) is
     enabled and applicable to the CURRENT forward. Requires:
-      - env SGLANG_DP_USE_GATHERV (default off),
+      - env SGLANG_DP_USE_GATHERV (or a device communicator advertising native
+        single-round `supports_native_gatherv` when the env var is unset),
       - supported layout (attn_tp_size==1, tp_size==attn_dp_size),
       - SUM_LEN padding mode. The gatherv pair (all_gatherv + reduce_scatterv) is
         only valid under SUM_LEN; under MAX_LEN the buffer is equal-padded and the
@@ -934,13 +937,18 @@ def is_dp_gatherv_active() -> bool:
         per-forward padding via _DpGatheredBufferWrapper.is_dp_max_padding() (set by
         set_dp_buffer_len) keeps callers that lack a ForwardBatch (e.g.
         dp_reduce_scatter_tensor) consistent."""
-    return (
-        _USE_DP_GATHERV
-        and not world_dp_gather_enabled()
-        and get_parallel().attn_tp_size == 1
-        and get_parallel().tp_size == get_parallel().attn_dp_size
-        and not _DpGatheredBufferWrapper.is_dp_max_padding()
-    )
+    parallel = get_parallel()
+    if (
+        world_dp_gather_enabled()
+        or parallel.attn_tp_size != 1
+        or parallel.tp_size != parallel.attn_dp_size
+        or _DpGatheredBufferWrapper.is_dp_max_padding()
+    ):
+        return False
+    if _USE_DP_GATHERV_ENV_SET:
+        return _USE_DP_GATHERV
+    device_comm = parallel.tp_group.get_available_device_comm()
+    return bool(getattr(device_comm, "supports_native_gatherv", False))
 
 
 def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
@@ -1107,6 +1115,70 @@ def dp_gather_replicate(
     )
 
 
+def dp_gather_replicate_async(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    forward_batch: ForwardBatch,
+):
+    """Launch an async Fork-Join DP gather when the device communicator supports it.
+
+    Returns `(join_handle, keepalive)` on a rank-uniform match (so independent
+    local compute such as replicated shared experts can overlap concurrently
+    with peer RDMA in both Eager and single-graph capture), or `None` when the
+    caller should run synchronous `dp_gather_replicate`.
+    """
+    parallel = get_parallel()
+    if (
+        parallel.attn_cp_size > 1
+        or parallel.attn_tp_size != 1
+        or world_dp_gather_enabled()
+        or forward_batch.dp_padding_mode is None
+    ):
+        return None
+    device_comm = parallel.tp_group.get_available_device_comm()
+    if device_comm is None or not getattr(
+        device_comm, "supports_async_fork_join", False
+    ):
+        return None
+
+    _note_dp_gather_in_prefill_graph()
+    if forward_batch.dp_padding_mode.is_max_len():
+        if (
+            local_tokens.shape[0] <= 0
+            or global_tokens.shape[0]
+            != parallel.tp_group.world_size * local_tokens.shape[0]
+        ):
+            return None
+        handle = device_comm.all_gather_async(global_tokens, local_tokens, sizes=None)
+        return handle, local_tokens
+
+    if not is_dp_gatherv_active():
+        return None
+    if (
+        _use_dp_gather_fp8()
+        and global_tokens.dtype == torch.bfloat16
+        and global_tokens.shape[-1] % _DP_GATHER_FP8_GROUP == 0
+    ):
+        return None
+    sizes = get_dp_global_num_tokens()
+    if sizes is None or sum(sizes) != global_tokens.shape[0]:
+        sizes = _dp_gatherv_sizes(forward_batch)
+    if sizes is None or sum(sizes) != global_tokens.shape[0]:
+        return None
+
+    rank = dp_slot_in(sizes)
+    local_rows = sizes[rank]
+    if local_tokens.shape[0] == local_rows:
+        local_real = local_tokens
+    elif local_tokens.shape[0] > local_rows:
+        local_real = local_tokens[:local_rows]
+    else:
+        local_real = local_tokens.new_zeros((local_rows, *local_tokens.shape[1:]))
+        local_real[: local_tokens.shape[0]].copy_(local_tokens)
+    handle = device_comm.all_gather_async(global_tokens, local_real, sizes=sizes)
+    return handle, local_real
+
+
 def dp_scatter(
     local_tokens: torch.Tensor,  # output
     global_tokens: torch.Tensor,  # input
@@ -1253,14 +1325,23 @@ def dp_reduce_scatterv_async(
     global_tokens: torch.Tensor,
     sizes: List[int],
     event_key=("combine", 0),
-) -> torch.cuda.Event:
+):
     """Launch the TBO variable-length combine on the shared comm stream.
     ``sizes`` has one entry per full-TP rank: a shard of its DP-local rows."""
+    parallel = get_parallel()
+    attn_tp_size = parallel.attn_tp_size
+    device_comm = parallel.tp_group.get_available_device_comm()
+    if (
+        attn_tp_size == 1
+        and device_comm is not None
+        and getattr(device_comm, "supports_async_fork_join", False)
+    ):
+        return device_comm.reduce_scatter_async(
+            output_local, global_tokens, sizes=sizes
+        )
     comm = get_dp_tbo_comm_stream()
     compute = torch.cuda.current_stream()
     ev = _tbo_event(event_key)
-    parallel = get_parallel()
-    attn_tp_size = parallel.attn_tp_size
     if attn_tp_size == 1:
         output_shard = output_local
     else:

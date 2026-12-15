@@ -136,6 +136,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     adds_replicated_output_to_partial,
+    can_merge_post_experts_all_reduce,
     filter_moe_weight_param_global_expert,
     get_num_fused_shared_experts,
     has_per_rank_fused_shared_slots,
@@ -143,6 +144,7 @@ from sglang.srt.layers.moe.utils import (
     is_sbo_enabled,
     is_tbo_enabled,
     should_add_replicated_moe_output,
+    should_skip_post_experts_all_reduce,
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -1491,6 +1493,65 @@ class DeepseekV2MoE(nn.Module):
             and not self._fuse_shared_experts_inside_sbo
             and not skip_shared_experts
         ):
+            overlapped_ar_comm = None
+            if (
+                self.shared_experts is not None
+                and self._shared_expert_tp1
+                and self.reduce_results
+                and not (return_moe_output or leave_output_sum)
+                and final_hidden_states.dtype == torch.bfloat16
+                and final_hidden_states.is_contiguous()
+                and final_hidden_states.data_ptr() != hidden_states.data_ptr()
+                and not get_exec().comm.enable_quant_communications
+            ):
+                parallel = get_parallel()
+                reduce_ep = (
+                    parallel.moe_ep_size > 1
+                    and not should_skip_post_experts_all_reduce(is_tp_path=False)
+                )
+                reduce_tp = (
+                    parallel.moe_tp_size > 1
+                    and not should_skip_post_experts_all_reduce(is_tp_path=True)
+                )
+                if reduce_ep and reduce_tp and can_merge_post_experts_all_reduce():
+                    reduce_group = parallel.tp_group
+                elif reduce_ep != reduce_tp:
+                    reduce_group = (
+                        parallel.moe_ep_group if reduce_ep else parallel.moe_tp_group
+                    )
+                else:
+                    reduce_group = None
+                if (
+                    reduce_group is not None
+                    and reduce_group.world_size > 1
+                    and final_hidden_states.numel() >= reduce_group.world_size
+                ):
+                    cand_comm = reduce_group.get_available_device_comm()
+                    if cand_comm is not None and getattr(
+                        cand_comm, "supports_async_fork_join", False
+                    ):
+                        overlapped_ar_comm = cand_comm
+
+            if overlapped_ar_comm is not None:
+                final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+                    self.experts,
+                    final_hidden_states,
+                    None,
+                    self.routed_scaling_factor,
+                )
+                ar_handle = overlapped_ar_comm.all_reduce_async(final_hidden_states)
+                try:
+                    shared_output = self._forward_shared_experts(
+                        hidden_states,
+                        gemm_output_zero_allocator,
+                        pre_quant_input=pre_quant_input,
+                    )
+                finally:
+                    ar_handle.wait()
+                if shared_output is not None and self._adds_replicated_output():
+                    final_hidden_states += shared_output
+                return final_hidden_states
+
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,

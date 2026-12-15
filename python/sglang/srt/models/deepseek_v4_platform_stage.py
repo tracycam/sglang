@@ -34,6 +34,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     _tbo_gather_moe_input,
     _tbo_run_moe,
     _tbo_wait_moe_output,
+    _wait_async_comm,
     shared_expert_runs_locally,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
@@ -476,7 +477,7 @@ class NonCudaDecoderMixin:
         )
 
     def op_gather_b(self, state):
-        torch.cuda.current_stream().wait_event(state.pop("gather_event"))
+        _wait_async_comm(state.pop("gather_event"))
         # Compute now ordered after the gather -> the gather input is safe to
         # release (freed on the compute stream, no record_stream deferral).
         state.pop("gather_keepalive")
