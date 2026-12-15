@@ -611,66 +611,71 @@ def get_dp_local_slice_cpu(
     return local_start_pos, local_num_tokens
 
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 from sglang.srt.distributed.utils import all_gather_single
 
 
-def memcpy_torch(dst, src, dim, offset, sz, offset_src):
-    assert dim == 0, "Only dim=0 supported"
-    assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
+class DynamicSliceCopy(BaseFusedOp):
+    """Copy a dynamic row slice along dim=0 between `src` and `dst`.
 
-    total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
-    if total_rows_dst == 0 or total_rows_src == 0:
-        return
+    CUDA/ROCm uses `memcpy_triton`; out-of-tree platforms register a device
+    kernel via `BaseFusedOp.register_oot_forward(DynamicSliceCopy, ...)`.
+    """
 
-    if not isinstance(offset, torch.Tensor) and not isinstance(sz, torch.Tensor):
-        off_i, sz_i = int(offset), int(sz)
-        dst_start, src_start = (0, off_i) if offset_src else (off_i, 0)
-        dst_end = min(dst_start + sz_i, total_rows_dst)
-        src_end = min(src_start + sz_i, total_rows_src)
-        actual_sz = min(dst_end - dst_start, src_end - src_start)
-        if actual_sz > 0:
-            dst[dst_start : dst_start + actual_sz].copy_(
-                src[src_start : src_start + actual_sz]
-            )
-        return
+    def forward_native(self, dst, src, dim, offset, sz, offset_src):
+        assert dim == 0, "Only dim=0 supported"
+        assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
 
-    # Capture-safe zero-sync on-device path when offset/sz are device tensors.
-    dev = dst.device
-    off_t = (
-        offset.to(device=dev, dtype=torch.int64).reshape(())
-        if isinstance(offset, torch.Tensor)
-        else torch.tensor(int(offset), device=dev, dtype=torch.int64)
-    )
-    sz_t = (
-        sz.to(device=dev, dtype=torch.int64).reshape(())
-        if isinstance(sz, torch.Tensor)
-        else torch.tensor(int(sz), device=dev, dtype=torch.int64)
-    )
-    j = torch.arange(total_rows_dst, device=dev, dtype=torch.int64)
-    if offset_src:
-        # src[offset : offset + sz] -> dst[0 : sz]
-        src_idx_raw = off_t + j
-        valid = (j < sz_t) & (src_idx_raw >= 0) & (src_idx_raw < total_rows_src)
-    else:
-        # src[0 : sz] -> dst[offset : offset + sz]
-        src_idx_raw = j - off_t
-        valid = (src_idx_raw >= 0) & (src_idx_raw < sz_t) & (src_idx_raw < total_rows_src)
-    src_idx = src_idx_raw.clamp(0, total_rows_src - 1)
-    gathered = src.index_select(0, src_idx)
-    mask = valid.view(total_rows_dst, *([1] * (dst.ndim - 1)))
-    dst.copy_(torch.where(mask, gathered, dst))
+        total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
+        if total_rows_dst == 0 or total_rows_src == 0:
+            return dst
+
+        if isinstance(offset, torch.Tensor):
+            assert (
+                offset.device.type == "cpu"
+            ), "DynamicSliceCopy.forward_native requires host/CPU scalar offset; register a platform OOT kernel for device scalars"
+            off_i = int(offset.item())
+        else:
+            off_i = int(offset)
+
+        if isinstance(sz, torch.Tensor):
+            assert (
+                sz.device.type == "cpu"
+            ), "DynamicSliceCopy.forward_native requires host/CPU scalar sz; register a platform OOT kernel for device scalars"
+            sz_i = int(sz.item())
+        else:
+            sz_i = int(sz)
+
+        if sz_i <= 0:
+            return dst
+
+        if offset_src:
+            j_start = max(0, -off_i)
+            j_end = min(sz_i, total_rows_dst, total_rows_src - off_i)
+            if j_end > j_start:
+                dst[j_start:j_end].copy_(src[j_start + off_i : j_end + off_i])
+        else:
+            src_lim = min(sz_i, total_rows_src)
+            j_start = max(0, off_i)
+            j_end = min(total_rows_dst, off_i + src_lim)
+            if j_end > j_start:
+                dst[j_start:j_end].copy_(src[j_start - off_i : j_end - off_i])
+        return dst
+
+    def forward_cuda(self, dst, src, dim, offset, sz, offset_src):
+        memcpy_triton(dst, src, dim, offset, sz, offset_src)
+        return dst
 
 
-memcpy_cpu = memcpy_torch
-memcpy_func = memcpy_triton if is_cuda_alike() else memcpy_torch
+_DYNAMIC_SLICE_COPY = DynamicSliceCopy()
 
 
 def memcpy(dst, src, dim, offset, sz, offset_src):
-    if dst.is_cuda and src.is_cuda:
-        memcpy_func(dst, src, dim, offset, sz, offset_src)
+    if dst.device.type == "cpu" or src.device.type == "cpu":
+        _DYNAMIC_SLICE_COPY.forward_native(dst, src, dim, offset, sz, offset_src)
     else:
-        memcpy_torch(dst, src, dim, offset, sz, offset_src)
+        _DYNAMIC_SLICE_COPY(dst, src, dim, offset, sz, offset_src)
 
 
 def _cp_shard_rows(
