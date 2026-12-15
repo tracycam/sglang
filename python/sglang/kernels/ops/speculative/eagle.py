@@ -142,15 +142,28 @@ class FillAcceptOutCacheLoc(BaseFusedOp):
         accept_out_cache_loc: torch.Tensor,
         size: int,
     ) -> None:
+        if size <= 0 or out_cache_loc.numel() == 0:
+            return
         flat = accept_index.reshape(-1)[:size]
         valid = flat > -1
-        valid_idx = flat[valid].to(torch.int64)
-        n_valid = int(valid_idx.shape[0])
-        if n_valid > 0:
-            gathered = out_cache_loc.index_select(0, valid_idx).to(
-                accept_out_cache_loc.dtype
-            )
-            accept_out_cache_loc[:n_valid].copy_(gathered)
+        flat_i64 = flat.to(torch.int64)
+        safe_src = torch.where(valid, flat_i64, torch.zeros_like(flat_i64))
+        vals = out_cache_loc.index_select(0, safe_src).to(accept_out_cache_loc.dtype)
+        dst_len = int(accept_out_cache_loc.shape[0])
+        dst_pos = torch.cumsum(valid.to(torch.int64), dim=0) - 1
+        scratch = torch.empty(
+            (dst_len + 1,),
+            dtype=accept_out_cache_loc.dtype,
+            device=accept_out_cache_loc.device,
+        )
+        scratch[:dst_len].copy_(accept_out_cache_loc)
+        scatter_idx = torch.where(
+            valid,
+            dst_pos.clamp(min=0, max=dst_len),
+            torch.full_like(dst_pos, dst_len),
+        )
+        scratch.scatter_(0, scatter_idx, vals)
+        accept_out_cache_loc.copy_(scratch[:dst_len])
 
     def forward_cpu(
         self,

@@ -12,6 +12,7 @@
 # limitations under the License.
 # ==============================================================================
 from enum import IntEnum
+from typing import Optional
 
 import torch
 import triton
@@ -491,6 +492,7 @@ class VerifyTreeGreedy(BaseFusedOp):
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
         target_predict: torch.Tensor,
+        tree_topk: Optional[int] = None,
     ):
         if _is_cpu:
             sgl_verify_tree_greedy_cpu(
@@ -519,6 +521,7 @@ class VerifyTreeGreedy(BaseFusedOp):
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
         target_predict: torch.Tensor,
+        tree_topk: Optional[int] = None,
     ):
         from sglang.kernels.ops.speculative.tree import verify_tree_greedy
 
@@ -545,6 +548,7 @@ class VerifyTreeGreedy(BaseFusedOp):
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
         target_predict: torch.Tensor,
+        tree_topk: Optional[int] = None,
     ):
         from sgl_kernel import verify_tree_greedy
 
@@ -570,6 +574,7 @@ class VerifyTreeGreedy(BaseFusedOp):
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
         target_predict: torch.Tensor,
+        tree_topk: Optional[int] = None,
     ):
         return self.forward_native(
             predicts=predicts,
@@ -580,6 +585,7 @@ class VerifyTreeGreedy(BaseFusedOp):
             retrieve_next_token=retrieve_next_token,
             retrieve_next_sibling=retrieve_next_sibling,
             target_predict=target_predict,
+            tree_topk=tree_topk,
         )
 
     def forward_npu(
@@ -592,6 +598,7 @@ class VerifyTreeGreedy(BaseFusedOp):
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
         target_predict: torch.Tensor,
+        tree_topk: Optional[int] = None,
     ):
         from sgl_kernel_npu.sample.verify_tree_greedy import verify_tree_greedy
 
@@ -617,6 +624,7 @@ class VerifyTreeGreedy(BaseFusedOp):
         retrieve_next_token: torch.Tensor,
         retrieve_next_sibling: torch.Tensor,
         target_predict: torch.Tensor,
+        tree_topk: Optional[int] = None,
     ):
         verify_tree_greedy_triton(
             predicts=predicts,
@@ -643,6 +651,7 @@ def verify_tree_greedy_func(
     retrieve_next_token: torch.Tensor,
     retrieve_next_sibling: torch.Tensor,
     target_predict: torch.Tensor,
+    tree_topk: Optional[int] = None,
 ):
     return _VERIFY_TREE_GREEDY(
         predicts=predicts,
@@ -653,4 +662,5 @@ def verify_tree_greedy_func(
         retrieve_next_token=retrieve_next_token,
         retrieve_next_sibling=retrieve_next_sibling,
         target_predict=target_predict,
+        tree_topk=tree_topk,
     )

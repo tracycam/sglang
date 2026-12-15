@@ -1008,6 +1008,7 @@ def eagle_sample(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                tree_topk=getattr(verify_input, "tree_topk", None),
             )
 
         if _is_hip:
@@ -1051,6 +1052,7 @@ def eagle_sample(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                tree_topk=getattr(verify_input, "tree_topk", None),
             )
     elif sparse:
         from sglang.srt.speculative.uno_utils import (
@@ -1087,6 +1089,7 @@ def eagle_sample(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                tree_topk=getattr(verify_input, "tree_topk", None),
             )
 
         tp_group = (
