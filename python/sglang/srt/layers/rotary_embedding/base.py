@@ -15,6 +15,7 @@ from sglang.srt.layers.rotary_embedding.utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, publish_role
+from sglang.srt.utils.device import get_compiler_backend
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -165,6 +166,7 @@ class RotaryEmbedding(BaseFusedOp):
             self._forward_method = self.forward_native
             self._apply_rotary_emb_wrapped = torch.compile(
                 dynamic=True,
+                backend=get_compiler_backend(),
                 disable=_is_npu,
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None

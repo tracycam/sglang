@@ -104,6 +104,7 @@ from sglang.srt.utils import (
     print_info_once,
 )
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import get_compiler_backend
 
 logger = logging.getLogger(__name__)
 _FUSED_FP8_WRITER_LOGGED = False
@@ -731,7 +732,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert weights.dtype == torch.bfloat16
         return (weights * self.n_heads**-0.5).float()
 
-    @torch.compile(dynamic=True)
+    @torch.compile(dynamic=True, backend=get_compiler_backend())
     def _project_and_scale_head_gates_fp32(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ):
@@ -739,7 +740,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights = weights * self.n_heads**-0.5
         return weights
 
-    @torch.compile(dynamic=True)
+    @torch.compile(dynamic=True, backend=get_compiler_backend())
     def _get_logits_head_gate_fp32(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]], q_scale: torch.Tensor
     ):
@@ -748,13 +749,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
         return weights
 
-    @torch.compile(dynamic=True)
+    @torch.compile(dynamic=True, backend=get_compiler_backend())
     def _apply_q_scale_and_softmax_scale(
         self, weights: torch.Tensor, q_scale: torch.Tensor
     ):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
-    @torch.compile(dynamic=True)
+    @torch.compile(dynamic=True, backend=get_compiler_backend())
     def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
         weights = weights_raw * self.n_heads**-0.5
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale

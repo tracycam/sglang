@@ -29,6 +29,7 @@ from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
+    get_compiler_backend,
     is_cuda,
     is_gfx1250_supported,
     is_hip,
@@ -977,7 +978,7 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     return batch_next_token_ids, filtered_probs
 
 
-@torch.compile(dynamic=True, disable=is_npu())
+@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=is_npu())
 def multinomial_with_seed(
     logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:

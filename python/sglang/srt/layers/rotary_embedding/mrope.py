@@ -20,6 +20,7 @@ from sglang.srt.layers.rotary_embedding.yarn import (
     yarn_linear_ramp_mask,
 )
 from sglang.srt.runtime_context import attention_backends
+from sglang.srt.utils.device import get_compiler_backend
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
@@ -549,7 +550,9 @@ class Ernie4_5_VLRotaryEmbedding(MRotaryEmbedding):
             mrope_section=mrope_section,
             mrope_interleaved=mrope_interleaved,
         )
-        self._apply_rotary_emb_wrapped = torch.compile(dynamic=True)(apply_rotary_emb)
+        self._apply_rotary_emb_wrapped = torch.compile(
+            dynamic=True, backend=get_compiler_backend()
+        )(apply_rotary_emb)
 
     def _build_axis_map(self) -> Optional[torch.Tensor]:
         """No map: the shared builder reads mrope_section as t, h, w, Ernie as h, w, t."""

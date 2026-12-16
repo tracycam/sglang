@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.device import get_compiler_backend
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -47,13 +48,13 @@ class Fp4Indexer(Indexer):
     def _quantize_query(self, query: torch.Tensor, act_quant):
         return query, None
 
-    @torch.compile(dynamic=True)
+    @torch.compile(dynamic=True, backend=get_compiler_backend())
     def _get_logits_head_gate_fp32(self, x, q_scale):
         weights = self._project_head_gates(x)
         weights = weights * self.n_heads**-0.5
         return weights.unsqueeze(-1).float() * self.softmax_scale
 
-    @torch.compile(dynamic=True)
+    @torch.compile(dynamic=True, backend=get_compiler_backend())
     def _apply_q_scale_and_softmax_scale(self, weights: torch.Tensor, q_scale):
         return weights.unsqueeze(-1).float() * self.softmax_scale
 

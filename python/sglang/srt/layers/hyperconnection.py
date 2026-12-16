@@ -13,6 +13,7 @@ from sglang.srt.layers.hc_mix_flydsl import (
     weight_cache_key,
 )
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import get_compiler_backend
 
 _is_npu = is_npu()
 
@@ -255,8 +256,12 @@ class GatedResidual(HyperConnectionBase):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
-        self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
-        self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+        self._mix_compute = torch.compile(
+            _mix_compute, backend=get_compiler_backend(), disable=_is_npu
+        )
+        self._combine_compute = torch.compile(
+            _combine_compute, backend=get_compiler_backend(), disable=_is_npu
+        )
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:

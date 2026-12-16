@@ -23,6 +23,7 @@ import torch
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils.device import get_compiler_backend
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
 _is_hip = is_hip()
@@ -53,12 +54,18 @@ def patch_model(
         if enable_compile:
             _to_torch(model, reverse=False, num_tokens=num_tokens)
             backup_ca_comm = tp_group.ca_comm
+            backend = get_compiler_backend()
+            compile_kwargs = {
+                "backend": backend,
+                "dynamic": _is_hip and get_bool_env_var("SGLANG_TORCH_DYNAMIC_SHAPE"),
+            }
+            if backend == "inductor":
+                compile_kwargs["mode"] = os.environ.get(
+                    "SGLANG_TORCH_COMPILE_MODE", "max-autotune-no-cudagraphs"
+                )
             yield torch.compile(
                 torch.no_grad()(model.forward),
-                mode=os.environ.get(
-                    "SGLANG_TORCH_COMPILE_MODE", "max-autotune-no-cudagraphs"
-                ),
-                dynamic=_is_hip and get_bool_env_var("SGLANG_TORCH_DYNAMIC_SHAPE"),
+                **compile_kwargs,
             )
         else:
             yield model.forward
@@ -70,11 +77,13 @@ def patch_model(
 
 def set_torch_compile_config() -> None:
     import torch._dynamo.config
-    import torch._inductor.config
 
-    torch._inductor.config.coordinate_descent_tuning = True
-    torch._inductor.config.triton.unique_kernel_names = True
-    torch._inductor.config.fx_graph_cache = True
+    if get_compiler_backend() == "inductor":
+        import torch._inductor.config
+
+        torch._inductor.config.coordinate_descent_tuning = True
+        torch._inductor.config.triton.unique_kernel_names = True
+        torch._inductor.config.fx_graph_cache = True
 
     torch._dynamo.config.accumulated_cache_size_limit = 1024
     if hasattr(torch._dynamo.config, "cache_size_limit"):
