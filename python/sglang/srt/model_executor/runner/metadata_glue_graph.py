@@ -61,6 +61,13 @@ class MetadataGlueGraph:
     def reset(self):
         """Drop captured graphs (call when the runner recaptures its graphs —
         static buffers and backend state may have been rebuilt)."""
+        for st in self._states.values():
+            g = st.get("graph")
+            if g is not None and hasattr(g, "close"):
+                try:
+                    g.close()
+                except Exception:
+                    pass
         self._states.clear()
 
     def note_not_routed(self) -> None:
@@ -120,15 +127,27 @@ class MetadataGlueGraph:
             attn_backend.init_forward_metadata_out_graph(fb_view)
             return
 
-        if self._capture_stream is None:
-            self._capture_stream = torch.cuda.Stream()
-        graph = torch.cuda.CUDAGraph()
+        from sglang.srt.platforms import current_platform
+
         try:
-            # captured while serving: other threads may use CUDA meanwhile
-            with torch.cuda.graph(
-                graph, stream=self._capture_stream, capture_error_mode="thread_local"
-            ):
-                attn_backend.init_forward_metadata_out_graph(fb_view)
+            if current_platform.is_out_of_tree():
+                graph = current_platform.capture_device_graph(
+                    lambda: attn_backend.init_forward_metadata_out_graph(fb_view)
+                )
+                if graph is None:
+                    self.disabled = True
+                    self.eager += 1
+                    attn_backend.init_forward_metadata_out_graph(fb_view)
+                    return
+            else:
+                if self._capture_stream is None:
+                    self._capture_stream = torch.cuda.Stream()
+                graph = torch.cuda.CUDAGraph()
+                # captured while serving: other threads may use CUDA meanwhile
+                with torch.cuda.graph(
+                    graph, stream=self._capture_stream, capture_error_mode="thread_local"
+                ):
+                    attn_backend.init_forward_metadata_out_graph(fb_view)
         except Exception:
             if self.strict:
                 raise

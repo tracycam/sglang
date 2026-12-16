@@ -301,6 +301,11 @@ class SRTPlatform(DeviceMixin):
         """Whether this platform's current device stream is capturing a graph."""
         return False
 
+    def capture_device_graph(self, fn: Callable[[], Any]) -> Optional[Any]:
+        """Capture a zero-arg device op sequence into a replayable graph object
+        exposing ``.replay()``, or return ``None`` if unsupported on this platform."""
+        return None
+
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str
     ) -> bool:

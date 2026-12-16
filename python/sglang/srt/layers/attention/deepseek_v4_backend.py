@@ -1562,7 +1562,17 @@ class DeepseekV4AttnBackend(
         key = tuple(lens)
         cached = self._draft_extend_lens.get(key)
         if cached is None:
-            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            from sglang.srt.platforms import current_platform
+
+            capturing = (
+                current_platform.is_current_stream_capturing()
+                if current_platform.is_out_of_tree()
+                else (
+                    torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            )
+            if capturing:
                 raise RuntimeError(
                     f"draft block extend lengths {key} first seen inside the metadata "
                     "glue capture"
