@@ -110,14 +110,10 @@ def _map_record_hist_torch(
         in_range = in_range & valid_rows.unsqueeze(-1)
 
     flat_valid = in_range.reshape(-1)
-    if flat_valid.numel() == 0:
+    if flat_valid.numel() == 0 or num_physical == 0:
         return physical_ids.to(topk_ids.dtype) if write_output else None
-    sentinel = torch.full_like(flat_valid, num_physical, dtype=torch.int64)
-    flat_ids = torch.where(flat_valid, physical_ids.reshape(-1), sentinel)
-    sorted_ids = torch.sort(flat_ids).values
-    bins = torch.arange(num_physical + 1, device=flat_ids.device, dtype=torch.int64)
-    edges = torch.searchsorted(sorted_ids, bins, right=False)
-    load_buffer.add_((edges[1:] - edges[:-1]).to(load_buffer.dtype))
+    safe_ids = physical_ids.reshape(-1).masked_fill(~flat_valid, 0)
+    load_buffer.scatter_add_(0, safe_ids, flat_valid.to(load_buffer.dtype))
     return physical_ids.to(topk_ids.dtype) if write_output else None
 
 
