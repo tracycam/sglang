@@ -868,6 +868,56 @@ class _HostTable:
                 self._backing = torch.frombuffer(self._view, dtype=torch.uint8)
                 self.bytes = self._backing
 
+        if is_oot:
+            if per_node:
+                # Every rank holds the fd before rank 0 continues; the /proc path only
+                # resolves while rank 0 keeps its descriptor.
+                group.barrier()
+
+            def _prefault_and_register_oot() -> tuple[int, int]:
+                if not per_node:
+                    # Cached checkpoint pages, left by a previous server or by the loader,
+                    # make the huge-page faults fall back, so empty them first.
+                    _drop_page_cache_once("before pre-faulting the per-rank shard")
+                    np.frombuffer(self._view, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+                m_kb, h_kb = _huge_pages_backing(self._backing.data_ptr())
+                if (
+                    not per_node
+                    and self.mapped_nbytes >= _HUGEPAGE_SIZE
+                    and m_kb > 0
+                    and h_kb < m_kb * 0.98
+                ):
+                    # Collapse to 2 MiB THP BEFORE pinning into device PMMU, because
+                    # MADV_COLLAPSE cannot migrate pages once IOMMU/PMMU-pinned.
+                    drop_checkpoint_page_cache()
+                    self._collapse()
+                    m_kb, h_kb = _huge_pages_backing(self._backing.data_ptr())
+                self.device_ptr = current_platform.register_host_memory(
+                    self._backing, self.mapped_nbytes
+                )
+                self.pmmu_hugepage = current_platform.host_mapping_is_hugepage(
+                    self.device_ptr
+                )
+                return m_kb, h_kb
+
+            if (
+                not per_node
+                and group is not None
+                and getattr(group, "world_size", 1) > 1
+                and self.mapped_nbytes >= _HUGEPAGE_SIZE
+            ):
+                # Serialize large per-rank THP pre-fault + IOMMU/PMMU FOLL_LONGTERM
+                # pinning across ranks to prevent concurrent kernel compaction livelocks.
+                mapped_kb, huge_kb = 0, 0
+                for turn in range(group.world_size):
+                    if group.rank_in_group == turn:
+                        mapped_kb, huge_kb = _prefault_and_register_oot()
+                    group.barrier()
+            else:
+                mapped_kb, huge_kb = _prefault_and_register_oot()
+            self._log_hugepage_status(name, mapped_kb, huge_kb, per_node)
+            return
+
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the huge-page faults fall back, so empty them first.
@@ -877,28 +927,6 @@ class _HostTable:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
-
-        if is_oot:
-            mapped_kb, huge_kb = _huge_pages_backing(self._backing.data_ptr())
-            if (
-                not per_node
-                and self.mapped_nbytes >= _HUGEPAGE_SIZE
-                and mapped_kb > 0
-                and huge_kb < mapped_kb * 0.98
-            ):
-                # Collapse to 2 MiB THP BEFORE pinning into device PMMU, because
-                # MADV_COLLAPSE cannot migrate pages once IOMMU/PMMU-pinned.
-                drop_checkpoint_page_cache()
-                self._collapse()
-                mapped_kb, huge_kb = _huge_pages_backing(self._backing.data_ptr())
-            self.device_ptr = current_platform.register_host_memory(
-                self._backing, self.mapped_nbytes
-            )
-            self.pmmu_hugepage = current_platform.host_mapping_is_hugepage(
-                self.device_ptr
-            )
-            self._log_hugepage_status(name, mapped_kb, huge_kb, per_node)
-            return
 
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
