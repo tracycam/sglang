@@ -272,7 +272,9 @@ class StandardDispatcher(BaseDispatcher):
                     # drop sentinel both the triton and deep_gemm runners honor.
                     if _MASK_DP_PAD_MOE and is_dp_max_padding():
                         mask_dp_pad_moe_topk_ids(topk_ids_local)
-                    topk_output = topk_output._replace(topk_ids=topk_ids_local)
+                    topk_output = type(topk_output)(
+                        topk_output.topk_weights, topk_ids_local, *topk_output[2:]
+                    )
 
         return StandardDispatchOutput(
             hidden_states=hidden_states,
