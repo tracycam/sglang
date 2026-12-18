@@ -28,7 +28,10 @@ from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
-from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+from sglang.srt.models.qwen4_exp import (
+    Qwen4ExpForConditionalGeneration,
+    Qwen4MoeForConditionalGeneration,
+)
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactCacheMixin,
@@ -219,6 +222,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         Qwen3OmniMoeForConditionalGeneration,
         Cosmos3ForConditionalGeneration,
         Qwen4ExpForConditionalGeneration,
+        Qwen4MoeForConditionalGeneration,
     ]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
@@ -235,6 +239,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
             "intern_s2_preview",
             "interns2_mobius",
         ):
@@ -447,6 +452,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
             "intern_s2_preview",
             "interns2_mobius",
             "cosmos3_omni",
@@ -585,6 +591,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 "qwen3_5",
                 "qwen3_5_moe",
                 "qwen4_exp",
+            "qwen4_moe",
                 "intern_s2_preview",
                 "cosmos3_omni",
             ]
@@ -1027,6 +1034,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
             "intern_s2_preview",
             "interns2_mobius",
             "cosmos3_omni",

@@ -228,4 +228,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         return logits_output
 
 
-EntryClass = [Qwen4ExpForCausalLMMTP]
+class Qwen4MoeForCausalLMMTP(Qwen4ExpForCausalLMMTP):
+    pass
+
+
+EntryClass = [Qwen4ExpForCausalLMMTP, Qwen4MoeForCausalLMMTP]

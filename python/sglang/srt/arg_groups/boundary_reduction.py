@@ -23,6 +23,8 @@ _AR_ARCHITECTURES = {
     "MossVLForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpForCausalLMMTP",
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4MoeForCausalLMMTP",
 }
 
 

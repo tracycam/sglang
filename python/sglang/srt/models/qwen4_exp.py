@@ -926,9 +926,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         else:
             if batch.use_decode_fast_path:
                 contexts = batch.ngram_context
-            else:
+            elif batch.ngram_context.is_cuda:
                 contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
                     batch.req_indices, batch.token_offsets
+                ]
+            else:
+                offs = torch.arange(
+                    self.ngram_size,
+                    device=batch.token_offsets.device,
+                    dtype=batch.token_offsets.dtype,
+                )
+                contexts = batch.ngram_context[
+                    batch.req_indices.unsqueeze(1),
+                    batch.token_offsets.unsqueeze(1) + offs.unsqueeze(0),
                 ]
             contexts = contexts.to(torch.long)
             pool.ple_window_cache = (batch, contexts, None)
@@ -1321,7 +1331,7 @@ class Qwen4ExpPLELayer(nn.Module):
                     self.short_conv_dilation,
                     single_token=True,
                 )
-            else:
+            elif conv_input.is_cuda:
                 conv_output = F.conv1d(
                     conv_input,
                     self.conv1d.weight.to(dtype=x.dtype),
@@ -1329,6 +1339,11 @@ class Qwen4ExpPLELayer(nn.Module):
                     dilation=self.short_conv_dilation,
                     groups=self.conv_channels,
                 ).squeeze(-1)
+            else:
+                w = self.conv1d.weight.squeeze(1).float().unsqueeze(0)
+                conv_output = (
+                    conv_input[:, :, :: self.short_conv_dilation].float() * w
+                ).sum(dim=-1).to(dtype=x.dtype)
             next_state = conv_input[:, :, batch.row_width :]
             if not fused_state:
                 conv_state[batch.state_indices] = next_state.to(dtype=conv_state.dtype)
@@ -1353,7 +1368,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.conv1d.weight.to(dtype=x.dtype),
                 self.short_conv_dilation,
             )
-        else:
+        elif conv_input.is_cuda:
             conv_output = F.conv1d(
                 conv_input,
                 self.conv1d.weight.to(dtype=x.dtype),
@@ -1361,6 +1376,17 @@ class Qwen4ExpPLELayer(nn.Module):
                 dilation=self.short_conv_dilation,
                 groups=self.conv_channels,
             ).transpose(1, 2)
+        else:
+            w = self.conv1d.weight.squeeze(1).float()
+            out_len = batch.row_width
+            acc = conv_input[:, :, :out_len].float() * w[:, 0].view(1, -1, 1)
+            for k in range(1, self.conv_kernel_size):
+                off = k * self.short_conv_dilation
+                acc = acc + (
+                    conv_input[:, :, off : off + out_len].float()
+                    * w[:, k].view(1, -1, 1)
+                )
+            conv_output = acc.to(dtype=x.dtype).transpose(1, 2)
 
         if batch.mode.is_target_verify():
             intermediate_cache = short_conv.view.layer_intermediate_cache(
@@ -2170,6 +2196,7 @@ class Qwen4ExpAttentionDecoderLayer(
     ) -> torch.Tensor:
         overlap_indexer = (
             self.is_qsa
+            and hidden_states.is_cuda
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
@@ -2982,4 +3009,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
 
-EntryClass = [Qwen4ExpForConditionalGeneration]
+class Qwen4MoeForConditionalGeneration(Qwen4ExpForConditionalGeneration):
+    pass
+
+
+EntryClass = [Qwen4ExpForConditionalGeneration, Qwen4MoeForConditionalGeneration]

@@ -687,6 +687,7 @@ def handle_model_specific_adjustments(server_args: Any):
         "InternS2PreviewForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     ]:
         # The quantization/moe_runner_backend resolution moved to the
         # override registry (arg_groups/overrides.py:

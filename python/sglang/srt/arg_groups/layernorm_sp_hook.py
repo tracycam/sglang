@@ -180,7 +180,7 @@ def validate_layernorm_sp(
             "--enable-layernorm-sp requires tp_size > 1: there is no sequence to "
             "shard across a single TP rank."
         )
-    if architecture and architecture.startswith("Qwen4Exp"):
+    if architecture and architecture.startswith(("Qwen4Exp", "Qwen4Moe")):
         if ep_size != tp_size:
             raise ValueError(
                 "--enable-layernorm-sp requires ep_size == tp_size for Qwen4Exp; "

@@ -470,6 +470,8 @@ def is_qwen4_exp(config) -> bool:
     return _hf_arch(config) in (
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLMMTP",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLMMTP",
     )
 
 
@@ -1284,15 +1286,19 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Qwen3NextForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration"
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
         ):
             # The target's ModelConfig shares this hf_config object; deep-copy
             # before the MTP rewrites below so the target keeps its full depth.
             self.hf_config = copy.deepcopy(self.hf_config)
             self.hf_text_config = get_hf_text_config(self.hf_config)
-            self.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
+            self.hf_config.architectures[0] = (
+                "Qwen4MoeForCausalLMMTP"
+                if self.hf_config.architectures[0] == "Qwen4MoeForConditionalGeneration"
+                else "Qwen4ExpForCausalLMMTP"
+            )
             text_config = self.hf_text_config
             text_config.num_nextn_predict_layers = 1
             # layers_block_type follows layer_types, not num_hidden_layers,
@@ -2637,6 +2643,7 @@ multimodal_model_archs = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "InternS2PreviewForConditionalGeneration",
     "InternS2MobiusForConditionalGeneration",
     "Qwen3ASRForConditionalGeneration",
@@ -2708,6 +2715,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "KimiK3ForConditionalGeneration",

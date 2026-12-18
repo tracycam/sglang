@@ -170,3 +170,28 @@ class Qwen4ExpConfig(PretrainedConfig):
             self.text_config, "rope_parameters", {}
         )
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+
+
+class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+    model_type = "qwen4_moe"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    model_type = "qwen4_moe_text"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    model_type = "qwen4_moe"
+    sub_configs = {
+        "vision_config": Qwen4MoeVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)

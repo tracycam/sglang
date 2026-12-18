@@ -309,6 +309,18 @@ def gather_qsa_compressed_keys(
     output = compressed.new_empty((total_blocks, heads, dim))
     if total_blocks == 0:
         return output
+    if not compressed.is_cuda:
+        device = compressed.device
+        cu = cu_blocks.to(device=device, dtype=torch.long)
+        rows = torch.arange(total_blocks, device=device, dtype=torch.long)
+        seq_ids = torch.searchsorted(cu[1:], rows, right=True).clamp_max(
+            max(cu.shape[0] - 2, 0)
+        )
+        block_ids = rows - cu[seq_ids]
+        first = token_slot_table[seq_ids, block_ids * compress_ratio].long()
+        return compressed.index_select(
+            0, torch.div(first, compress_ratio, rounding_mode="floor")
+        )
     # Copy raw bytes: one kernel for every cache dtype (bf16 or FP8).
     row = heads * dim * compressed.element_size()
     assert compressed.is_contiguous() and row == triton.next_power_of_2(row)

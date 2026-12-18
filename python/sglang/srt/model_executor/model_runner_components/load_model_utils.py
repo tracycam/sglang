@@ -366,7 +366,10 @@ def load_model_with_memory_saver(
 
     if not is_draft_worker:
         architectures = model_config.hf_config.architectures or []
-        is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+        is_qwen4_exp = bool(
+            {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+            & set(architectures)
+        )
         ple_offload_embedding = get_exec().offload.ple_offload_embedding
         if ple_offload_embedding and not is_qwen4_exp:
             raise ValueError(

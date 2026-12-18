@@ -28,6 +28,7 @@ _KIMI_LINEAR_MODELS: set[str] = {
 _SUPPORTED_MODELS: set[str] = {
     "Glm5NextForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "KimiK31ForConditionalGeneration",
 } | _KIMI_LINEAR_MODELS
 # Models whose DSA layers run interleave CP; the others use zigzag.
@@ -89,7 +90,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         "enable-mixed-chunk": cfg.enable_mixed_chunk,
         "moe-dp-size > 1": cfg.moe_dp_size > 1,
     }
-    if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:
+    if arch in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration") or is_kimi_linear:
         unsupported |= {
             # The MoE runs TP experts on rows gathered over the TP group.
             # Waterfill turns on DeepEP and EP after this hook.
@@ -167,7 +168,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
 
     fields = {"enable_cp_tp_group_sharing": True}
-    if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:
+    if arch in ("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration") or is_kimi_linear:
         # These sequence collectives still have batch-dependent sizes.
         fields["cuda_graph_config"] = with_phase(
             cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED

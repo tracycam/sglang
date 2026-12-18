@@ -306,6 +306,84 @@ def _fused_gate_sigmoid_mul_add_kernel(
         tl.store(output_ptr + row_offset + offsets, result, mask=mask)
 
 
+class FusedGateSigmoidMul(BaseFusedOp):
+    """Fused shared-expert gating: `output = (output if do_add else 0) + sigmoid(hidden @ gate_w) * shared`."""
+
+    def forward_native(
+        self,
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        shared_output: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        do_add: bool,
+    ) -> None:
+        gate = torch.matmul(
+            hidden_states.float(), gate_weight.float().unsqueeze(-1)
+        )
+        gated = (torch.sigmoid(gate) * shared_output.float()).to(output.dtype)
+        if do_add:
+            output.add_(gated)
+        else:
+            output.copy_(gated)
+
+    def forward_triton(
+        self,
+        hidden_states: torch.Tensor,
+        gate_weight: torch.Tensor,
+        shared_output: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        do_add: bool,
+    ) -> None:
+        assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
+        assert gate_weight.is_contiguous(), "gate_weight must be contiguous"
+        assert shared_output.is_contiguous(), "shared_output must be contiguous"
+        assert output.is_contiguous(), "output must be contiguous"
+
+        num_tokens, hidden_dim = hidden_states.shape
+        assert gate_weight.shape == (hidden_dim,)
+        assert shared_output.shape == (num_tokens, hidden_dim)
+        assert output.shape == (num_tokens, hidden_dim)
+
+        max_warps = 16 if _is_hip else 32
+        config = {
+            "BLOCK_SIZE": triton.next_power_of_2(hidden_dim),
+            "num_warps": max(
+                min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), max_warps), 4
+            ),
+        }
+
+        if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
+            config["num_warps"] = min(config["num_warps"], 8)
+
+        use_pdl = is_arch_support_pdl()
+        pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
+
+        _fused_gate_sigmoid_mul_add_kernel[(num_tokens,)](
+            hidden_states,
+            gate_weight,
+            shared_output,
+            output,
+            hidden_dim=hidden_dim,
+            DO_ADD=do_add,
+            USE_PDL=use_pdl,
+            GATE_ONLY=False,
+            **config,
+            **pdl_kwargs,
+        )
+
+    forward_cuda = forward_triton
+    forward_hip = forward_triton
+    forward_npu = forward_triton
+    forward_xpu = forward_triton
+    forward_musa = forward_triton
+    forward_mlu = forward_triton
+
+
+_FUSED_GATE_SIGMOID_MUL = FusedGateSigmoidMul()
+
+
 def _launch_fused_gate_sigmoid_mul(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -314,41 +392,13 @@ def _launch_fused_gate_sigmoid_mul(
     *,
     do_add: bool,
 ) -> None:
-    assert hidden_states.is_contiguous(), "hidden_states must be contiguous"
-    assert gate_weight.is_contiguous(), "gate_weight must be contiguous"
-    assert shared_output.is_contiguous(), "shared_output must be contiguous"
-    assert output.is_contiguous(), "output must be contiguous"
-
-    num_tokens, hidden_dim = hidden_states.shape
-    assert gate_weight.shape == (hidden_dim,)
-    assert shared_output.shape == (num_tokens, hidden_dim)
-    assert output.shape == (num_tokens, hidden_dim)
-
-    max_warps = 16 if _is_hip else 32
-    config = {
-        "BLOCK_SIZE": triton.next_power_of_2(hidden_dim),
-        "num_warps": max(
-            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), max_warps), 4
-        ),
-    }
-
-    if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
-        config["num_warps"] = min(config["num_warps"], 8)
-
-    use_pdl = is_arch_support_pdl()
-    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
-
-    _fused_gate_sigmoid_mul_add_kernel[(num_tokens,)](
-        hidden_states,
-        gate_weight,
-        shared_output,
-        output,
-        hidden_dim=hidden_dim,
-        DO_ADD=do_add,
-        USE_PDL=use_pdl,
-        GATE_ONLY=False,
-        **config,
-        **pdl_kwargs,
+    if hidden_states.device.type == "cpu":
+        _FUSED_GATE_SIGMOID_MUL.forward_native(
+            hidden_states, gate_weight, shared_output, output, do_add=do_add
+        )
+        return
+    _FUSED_GATE_SIGMOID_MUL(
+        hidden_states, gate_weight, shared_output, output, do_add=do_add
     )
 
 

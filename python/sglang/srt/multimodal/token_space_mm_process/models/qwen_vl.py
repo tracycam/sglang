@@ -52,6 +52,7 @@ class QwenTokenSpaceServingSpec(TokenSpaceServingSpec):
         "Qwen3_5ForCausalLMMTP",
         "Qwen3OmniMoeForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     )
     auto_mm_io_worker_num = 16
 
@@ -92,6 +93,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
         "Qwen3_5ForCausalLMMTP",
         "Qwen3OmniMoeForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     )
     mm_item_fields = MappingProxyType(
         {
@@ -532,6 +534,7 @@ class QwenTokenSpaceProcessStrategy(TokenSpaceProcessStrategy):
             "qwen3_5",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4_moe",
         ):
             return None
         spans = [span for media_spans in mm_spans for span in media_spans]

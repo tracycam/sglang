@@ -792,6 +792,22 @@ class QSAIndexer(MultiPlatformOp):
             ),
         )
 
+    def forward_native(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch,
+        indexer_metadata,
+        cp_global_rope_positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self._forward_impl(
+            hidden_states,
+            positions,
+            forward_batch,
+            indexer_metadata,
+            cp_global_rope_positions,
+        )
+
     def forward_cuda(
         self,
         hidden_states: torch.Tensor,
